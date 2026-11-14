@@ -114,6 +114,13 @@
         <artifactId>webp-imageio</artifactId>
         <version>${webp-imageio.version}</version>
       </dependency>
+
+      <!-- ImageIO plugin for TIFF and BigTIFF decoding; resolves from the OSGeo repository, not Maven Central. -->
+      <dependency>
+        <groupId>it.geosolutions.imageio-ext</groupId>
+        <artifactId>imageio-ext-tiff</artifactId>
+        <version>${imageio-ext.version}</version>
+      </dependency>
     </dependencies>
   </dependencyManagement>
   <build>

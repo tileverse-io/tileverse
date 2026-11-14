@@ -145,3 +145,4 @@ info:
 	@echo "  - tileverse-vectortiles: Mapbox Vector Tiles <-> JTS"
 	@echo "  - tileverse-tilematrixset: OGC TileMatrixSet math"
 	@echo "  - tileverse-pmtiles: PMTiles v3 reader"
+	@echo "  - tileverse-cog: Cloud Optimized GeoTIFF reader"

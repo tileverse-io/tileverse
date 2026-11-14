@@ -89,6 +89,7 @@ Apache HttpClient 5.6 asks HTTP servers for Brotli whenever Brotli4j is on the c
 | `io.tileverse.storage` | `tileverse-storage-all` | The four storage modules above |
 | `io.tileverse.pmtiles` | `tileverse-pmtiles` | The PMTiles reader and tile stores |
 | `io.tileverse.versatiles` | `tileverse-versatiles` | The VersaTiles reader and tile stores |
+| `io.tileverse.cog` | `tileverse-cog` | The Cloud Optimized GeoTIFF reader |
 | `io.tileverse.vectortiles` | `tileverse-vectortiles` | The Mapbox Vector Tiles codec |
 | `io.tileverse.tilematrixset` | `tileverse-tilematrixset` | The OGC Tile Matrix Set model |
 | `io.tileverse.tilestore` | `tileverse-tilestore` | The tile store API shared by the archive readers |
@@ -101,3 +102,4 @@ One application can combine the cloud storage modules: none of them depends on N
 - [Why tileverse-storage?](storage/explanation/why.md): who the storage library is built for, how it compares with other Java storage libraries, and when to use another one.
 - [Read PMTiles](pmtiles/how-to/read-pmtiles.md): open an archive on a local disk, a web server or a cloud bucket, then read and decode its tiles.
 - [Read Versatiles](versatiles/how-to/read-versatiles.md): the same for VersaTiles containers.
+- [Read COGs](cog/how-to/read-cog.md): open a Cloud Optimized GeoTIFF and read pixel windows of its levels.

@@ -16,6 +16,7 @@ The documentation is at [tileverse.io](https://tileverse.io/), and the API refer
 | Library | Artifact | Use it to |
 | :--- | :--- | :--- |
 | **[Storage](https://tileverse.io/storage/)** | `tileverse-storage-all` | List, read, write and presign objects on local disks, HTTP, S3, Azure and GCS through one API, and read byte ranges of single files. |
+| **[COG](https://tileverse.io/cog/)** | `tileverse-cog` | Read pixel windows of Cloud Optimized GeoTIFFs, and list the COGs of a directory or a glob. |
 | **[PMTiles](https://tileverse.io/pmtiles/)** | `tileverse-pmtiles` | Read PMTiles archives, as tile bytes or as decoded vector and raster tiles. |
 | **[Versatiles](https://tileverse.io/versatiles/)** | `tileverse-versatiles` | Read VersaTiles containers, as tile bytes or as decoded vector and raster tiles. |
 | **[Vector Tiles](https://tileverse.io/vectortiles/)** | `tileverse-vectortiles` | Encode and decode Mapbox Vector Tiles with JTS geometries. |
@@ -38,6 +39,7 @@ graph TD
         VT[Vector Tiles]
         PMT[PMTiles]
         VER[Versatiles]
+        COG[COG]
     end
 
     subgraph "Spatial"
@@ -47,15 +49,15 @@ graph TD
     TS[Tile Store]
 
     subgraph "Related projects"
-        PQ["Parquetry<br/>Parquet, GeoParquet,<br/>Apache Iceberg,<br/>STAC GeoParquet"]
+        PQ["Parquetry:<br/>Parquet, GeoParquet,<br/>Apache Iceberg,<br/>STAC-GeoParquet"]
     end
 
     App --> ST
     App --> VT
+    App --> COG
     App --> PMT
     App --> VER
     App --> TMS
-
     PMT -.-> ST
     PMT -.-> VT
     PMT -.-> TMS
@@ -68,6 +70,8 @@ graph TD
 
     TS -.-> VT
     TS -.-> TMS
+
+    COG -.-> ST
 
     App --> PQ
     PQ -.-> ST

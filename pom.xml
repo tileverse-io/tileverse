@@ -40,6 +40,7 @@
     <module>tileverse-compression</module>
     <module>tileverse-pmtiles</module>
     <module>tileverse-versatiles</module>
+    <module>tileverse-cog</module>
     <module>internal</module>
   </modules>
 
@@ -105,6 +106,8 @@
     See https://github.com/usefulness/webp-imageio
     -->
     <webp-imageio.version>0.10.0</webp-imageio.version>
+    <!-- ImageIO TIFF plugin reading BigTIFF, from the OSGeo repository; the optional decoder of tileverse-cog. -->
+    <imageio-ext.version>2.1.4</imageio-ext.version>
 
     <!-- Test Dependency versions -->
     <assertj.version>3.27.7</assertj.version>

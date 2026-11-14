@@ -133,6 +133,12 @@ nav:
       - Read Versatiles: versatiles/how-to/read-versatiles.md
     - Reference:
       - Format support: versatiles/reference/format-support.md
+  - COG:
+    - Overview: cog/index.md
+    - How-to guides:
+      - Read COGs: cog/how-to/read-cog.md
+    - Reference:
+      - Format support: cog/reference/format-support.md
   - Vector Tiles:
     - Overview: vectortiles/index.md
     - How-to guides:

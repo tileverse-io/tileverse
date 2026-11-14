@@ -93,6 +93,12 @@
       <groupId>io.tileverse.versatiles</groupId>
       <artifactId>tileverse-versatiles</artifactId>
     </dependency>
+
+    <!-- COG module -->
+    <dependency>
+      <groupId>io.tileverse.cog</groupId>
+      <artifactId>tileverse-cog</artifactId>
+    </dependency>
   </dependencies>
 
   <build>

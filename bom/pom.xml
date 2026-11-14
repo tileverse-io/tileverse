@@ -91,6 +91,18 @@
         <artifactId>tileverse-versatiles</artifactId>
         <version>${project.version}</version>
       </dependency>
+      <dependency>
+        <groupId>io.tileverse.cog</groupId>
+        <artifactId>tileverse-cog</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <!-- The COG fixtures and test range readers, for downstream tests. -->
+      <dependency>
+        <groupId>io.tileverse.cog</groupId>
+        <artifactId>tileverse-cog</artifactId>
+        <version>${project.version}</version>
+        <type>test-jar</type>
+      </dependency>
     </dependencies>
   </dependencyManagement>
   <build>

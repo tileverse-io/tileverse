@@ -58,6 +58,10 @@ docs/
 │   │   ├── index.md
 │   │   ├── how-to/       # read-versatiles
 │   │   └── reference/    # format-support
+│   ├── cog/
+│   │   ├── index.md
+│   │   ├── how-to/       # read-cog
+│   │   └── reference/    # format-support
 │   ├── vectortiles/
 │   │   ├── index.md
 │   │   └── how-to/       # encode, decode

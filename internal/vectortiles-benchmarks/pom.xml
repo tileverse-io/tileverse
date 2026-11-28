@@ -63,10 +63,10 @@
       <snapshots>
         <enabled>false</enabled>
       </snapshots>
-      <!-- java-vector-tile is published to the OSGeo repository -->
-      <id>osgeo</id>
-      <name>OSGeo Release Repository</name>
-      <url>https://repo.osgeo.org/repository/release/</url>
+      <!-- java-vector-tile is not on Maven Central: ECC publishes it to its own repository -->
+      <id>ecc</id>
+      <name>Electronic Chart Centre Release Repository</name>
+      <url>https://maven.ecc.no/releases</url>
     </repository>
   </repositories>
 

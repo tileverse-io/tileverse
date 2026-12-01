@@ -11,7 +11,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
 
-/** Brotli through Brotli4j, with {@code org.brotli:dec} as the pure-Java fallback. Decode only. */
+/** Brotli through {@code org.brotli:dec}, or through Brotli4j when the application adds it. Decode only. */
 // One stateless instance, returned by the Codec factories
 @SuppressWarnings("java:S6548")
 final class BrotliCodec implements Codec {

@@ -123,8 +123,8 @@ The Module column names the modules declaring each dependency.
 | **[Caffeine](https://github.com/ben-manes/caffeine)** | High-performance in-memory caching | `cache`, `storage-core`, `tilestore`, `pmtiles`, `versatiles` |
 | **[Jackson](https://github.com/FasterXML/jackson)** 3 | JSON encodings (OGC TMS, TileJSON, PMTiles and Versatiles metadata) | `tilematrixset`, `tilestore`, `pmtiles`, `versatiles` |
 | **[webp-imageio](https://github.com/usefulness/webp-imageio)** | `ImageIO` plugin for WebP-encoded raster tiles (registered via JDK SPI; ships native libs for Linux and macOS on x86_64 and arm64, and for Windows on x86 and x86_64) | `pmtiles`, `versatiles` |
-| **[Brotli4j](https://github.com/hyperxpro/Brotli4j)** | Native Brotli decoder for tiles, directories and indexes (native libraries for Linux and macOS on x86_64 and arm64, and for Windows on x86_64) | `compression` |
-| **[Brotli decoder](https://github.com/google/brotli)** | Pure-Java Brotli decoder, used when the Brotli4j native library cannot load | `compression` |
+| **[Brotli4j](https://github.com/hyperxpro/Brotli4j)** | Native Brotli decoder for tiles, directories and indexes, optional: used when the application adds it (native libraries for Linux and macOS on x86_64 and arm64, and for Windows on x86_64) | `compression` |
+| **[Brotli decoder](https://github.com/google/brotli)** | Pure-Java Brotli decoder, used without Brotli4j or when its native library cannot load | `compression` |
 | **[jlibdeflate](https://github.com/fulcrumgenomics/jlibdeflate)** | Native gzip decoder (libdeflate) for tiles, directories and metadata; the JDK decodes gzip when its native library cannot load | `compression` |
 | **[zstd-jni](https://github.com/luben/zstd-jni)** | Native Zstandard codec | `compression` |
 | **[SLF4J](https://www.slf4j.org/)** | Logging abstraction | All |

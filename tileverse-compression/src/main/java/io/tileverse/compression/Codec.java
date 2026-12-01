@@ -14,9 +14,10 @@ import java.nio.ByteBuffer;
  * A compression codec: none, gzip, Brotli or Zstandard. Formats map the compression codes of their headers to a codec
  * and leave the byte work to it.
  *
- * <p>gzip and Brotli decode with native libraries, libdeflate and Brotli4j, loaded on first use. When a native library
- * cannot load on this platform, decoding falls back to a slower pure-Java decoder, and one warning is logged for the
- * life of the JVM.
+ * <p>gzip decodes with the native libdeflate library, loaded on first use. Brotli decodes with the pure-Java decoder of
+ * {@code org.brotli:dec}, or with the native Brotli4j library when the application has Brotli4j on its classpath. When
+ * a native library cannot load on this platform, decoding falls back to a slower pure-Java decoder, and one warning is
+ * logged for the life of the JVM.
  *
  * <p>Codecs are stateless and safe to share across threads.
  */

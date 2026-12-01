@@ -62,45 +62,54 @@
       <artifactId>tileverse-io</artifactId>
     </dependency>
     <!--
-     gzip via jlibdeflate with java.util.zip as the fallback, Brotli via brotli4j with org.brotli:dec
-     as the pure-Java fallback, Zstandard via zstd-jni
+     gzip via jlibdeflate with java.util.zip as the fallback, Brotli via org.brotli:dec or brotli4j, Zstandard
+     via zstd-jni
     -->
     <dependency>
       <groupId>com.fulcrumgenomics</groupId>
       <artifactId>jlibdeflate</artifactId>
     </dependency>
+    <!--
+     brotli4j and its native jars are optional: Brotli decodes with org.brotli:dec unless the application adds them.
+     Apache HttpClient 5.6 asks servers for Brotli whenever brotli4j is on the classpath, and fails to decode their
+     answers when the application has not loaded the native library of brotli4j. Applications add brotli4j and the
+     native jars of their platforms, from the list below: the brotli4j POM picks one native jar by the OS of the
+     build machine. tileverse-dependencies manages their versions.
+    -->
     <dependency>
       <groupId>com.aayushatharva.brotli4j</groupId>
       <artifactId>brotli4j</artifactId>
+      <optional>true</optional>
     </dependency>
-    <!--
-     The brotli4j POM picks one native jar by the OS of the build machine. Declaring all five makes the artifact
-     work on each platform regardless of where it was built.
-    -->
     <dependency>
       <groupId>com.aayushatharva.brotli4j</groupId>
       <artifactId>native-linux-x86_64</artifactId>
       <scope>runtime</scope>
+      <optional>true</optional>
     </dependency>
     <dependency>
       <groupId>com.aayushatharva.brotli4j</groupId>
       <artifactId>native-linux-aarch64</artifactId>
       <scope>runtime</scope>
+      <optional>true</optional>
     </dependency>
     <dependency>
       <groupId>com.aayushatharva.brotli4j</groupId>
       <artifactId>native-osx-x86_64</artifactId>
       <scope>runtime</scope>
+      <optional>true</optional>
     </dependency>
     <dependency>
       <groupId>com.aayushatharva.brotli4j</groupId>
       <artifactId>native-osx-aarch64</artifactId>
       <scope>runtime</scope>
+      <optional>true</optional>
     </dependency>
     <dependency>
       <groupId>com.aayushatharva.brotli4j</groupId>
       <artifactId>native-windows-x86_64</artifactId>
       <scope>runtime</scope>
+      <optional>true</optional>
     </dependency>
     <dependency>
       <groupId>org.brotli</groupId>
@@ -117,6 +126,26 @@
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-jar-plugin</artifactId>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-surefire-plugin</artifactId>
+        <executions>
+          <execution>
+            <!-- brotli4j is optional: the codecs must decode without it -->
+            <id>without-brotli4j</id>
+            <goals>
+              <goal>test</goal>
+            </goals>
+            <configuration>
+              <test>CodecTest</test>
+              <classpathDependencyExcludes>
+                <classpathDependencyExclude>com.aayushatharva.brotli4j:*</classpathDependencyExclude>
+              </classpathDependencyExcludes>
+              <reportNameSuffix>without-brotli4j</reportNameSuffix>
+            </configuration>
+          </execution>
+        </executions>
       </plugin>
     </plugins>
   </build>

@@ -46,6 +46,35 @@ Without the BOM, give each dependency its version, `2.1.2`. Tileverse needs Java
 
 Since 2.2, `io.tileverse:tileverse-dependencies` manages the versions of the third-party libraries used by Tileverse, such as Caffeine, Jackson, JTS and the compression libraries. Import it before `tileverse-bom` to build against the versions tested with Tileverse.
 
+### Native Brotli decoding
+
+Tileverse decodes Brotli with a pure-Java decoder. To decode with the native library instead, add [Brotli4j](https://github.com/hyperxpro/Brotli4j) and the native jar of each platform running the application. The snippets below take their versions from `tileverse-dependencies`, imported as described above. The Brotli4j POM adds only the native jar of the machine running the Maven build, and Gradle adds none.
+
+=== "Maven"
+
+    ```xml
+    <dependency>
+        <groupId>com.aayushatharva.brotli4j</groupId>
+        <artifactId>brotli4j</artifactId>
+    </dependency>
+    <dependency>
+        <groupId>com.aayushatharva.brotli4j</groupId>
+        <artifactId>native-linux-x86_64</artifactId>
+        <scope>runtime</scope>
+    </dependency>
+    ```
+
+=== "Gradle"
+
+    ```kotlin
+    dependencies {
+        implementation("com.aayushatharva.brotli4j:brotli4j")
+        runtimeOnly("com.aayushatharva.brotli4j:native-linux-x86_64")
+    }
+    ```
+
+Apache HttpClient 5.6 asks HTTP servers for Brotli whenever Brotli4j is on the classpath, and decodes their answers without loading the native library. An application using HttpClient 5.6 must load the native library at startup with `Brotli4jLoader.ensureAvailability()`, or its requests answered with Brotli fail.
+
 ## Modules
 
 | Group | Artifact | Contents |

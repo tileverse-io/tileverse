@@ -172,3 +172,6 @@ extra:
       link: https://github.com/tileverse-io/tileverse
     - icon: fontawesome/solid/globe
       link: https://tileverse.io
+    - icon: brand/parquetry
+      link: https://parquetry.io
+      name: "Parquetry: Parquet and GeoParquet for Java"

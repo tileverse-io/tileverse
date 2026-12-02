@@ -122,6 +122,8 @@ sed -E 's/ rx="5.75" ry="5.75"//' favicon.svg > /tmp/touch.svg
 rsvg-convert -w 180 -h 180 /tmp/touch.svg -o apple-touch-icon.png
 ```
 
+The footer links to [parquetry.io](https://parquetry.io) with the 16 pixel favicon of Parquetry, copied to `overrides/.icons/brand/parquetry.svg`. Its own background square keeps it readable on the light and the dark footer. Zensical caches the icons of `overrides/.icons/` in `.cache/` and does not watch them: after changing one, remove `.cache/` and restart `./serve.sh`.
+
 ## Writing pages
 
 The site follows the [Diataxis framework](https://diataxis.fr/). A library section groups its pages under **Tutorial**, to learn by doing, **How-to guides**, to do one task, **Reference**, to look a fact up, and **Explanation**, to understand how and why. The overview of a section shows a first program, and a small library needs no separate tutorial. Keep a page to one of the four. If a page mixes a walkthrough with reference tables, split it.

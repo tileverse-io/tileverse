@@ -36,7 +36,7 @@ workspace "Tileverse" "Architecture documentation for the Tileverse Java librari
         }
 
         # The whole Tileverse software system
-        tileverse = softwareSystem "Tileverse" "Java toolkit for cloud-native geospatial data access: object-storage I/O abstraction, PMTiles and Versatiles archive readers, Mapbox Vector Tiles codec, OGC Tile Matrix Set model, and format-agnostic tile stores." {
+        tileverse = softwareSystem "Tileverse" "Java toolkit for cloud-native geospatial data access: object-storage I/O abstraction, PMTiles and Versatiles archive readers, Cloud Optimized GeoTIFF reader, Mapbox Vector Tiles codec, OGC Tile Matrix Set model, and format-agnostic tile stores." {
             tags "TileverseSystem"
 
             # === Storage modules ===
@@ -193,6 +193,10 @@ workspace "Tileverse" "Architecture documentation for the Tileverse Java librari
                 }
             }
 
+            cogModule = container "tileverse-cog" "Cloud Optimized GeoTIFF reader: verifies the layout of a file, then reads pixel windows of its levels and their masks" "Java 17" {
+                tags "Module,Format"
+            }
+
             pmtilesModule = container "tileverse-pmtiles" "PMTiles v3 archive reader: low-level PMTilesReader plus PMTilesVectorTileStore and PMTilesRasterTileStore wrappers" "Java 17" {
                 tags "Module,Format"
 
@@ -285,6 +289,10 @@ workspace "Tileverse" "Architecture documentation for the Tileverse Java librari
         pmtilesModule -> cacheModule "Caches parsed directories with"
         versatilesModule -> cacheModule "Caches parsed block indexes with"
         tilestoreModule -> cacheModule "Caches decoded tiles with"
+
+        cogModule -> coreModule "Reads directories and tiles through RangeReader"
+        cogModule -> cacheModule "Caches parsed directories and tile indexes with"
+        cogModule -> ioModule "Describes the byte ranges of tiles with ByteRange"
 
         tilestoreModule -> tilematrixsetModule "Builds on TileMatrixSet"
         tilestoreModule -> vectortilesModule "Returns VectorTile from VectorTileStore"

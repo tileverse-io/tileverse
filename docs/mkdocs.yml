@@ -9,7 +9,8 @@ docs_dir: src
 
 theme:
   name: material
-  logo: assets/images/tileverse-logo.svg
+  custom_dir: overrides
+  logo: assets/images/tileverse-mark.svg
   favicon: assets/images/favicon.ico
   features:
     - navigation.tabs
@@ -23,15 +24,15 @@ theme:
   palette:
     - media: "(prefers-color-scheme: light)"
       scheme: default
-      primary: blue
-      accent: blue
+      primary: custom
+      accent: custom
       toggle:
         icon: material/brightness-7
         name: Switch to dark mode
     - media: "(prefers-color-scheme: dark)"
       scheme: slate
-      primary: blue
-      accent: blue
+      primary: custom
+      accent: custom
       toggle:
         icon: material/brightness-4
         name: Switch to light mode
@@ -40,12 +41,9 @@ theme:
     code: JetBrains Mono
   icon:
     repo: fontawesome/brands/github
-  
+
 extra_css:
   - assets/stylesheets/extra.css
-
-extra_javascript:
-  - assets/javascripts/logo-link.js
 
 markdown_extensions:
   - admonition
@@ -162,9 +160,11 @@ nav:
       - Architecture: developer-guide/explanation/architecture.md
 
 extra:
+  # The deploy job sets GOOGLE_ANALYTICS_KEY from the repository variable of the same name. Local and pull request
+  # builds have no key, and overrides/main.html then leaves the analytics out of the pages.
   analytics:
     provider: google
-    property: G-510Y1KN03V
+    property: !ENV GOOGLE_ANALYTICS_KEY
   version:
     provider: mike
   social:
@@ -172,3 +172,6 @@ extra:
       link: https://github.com/tileverse-io/tileverse
     - icon: fontawesome/solid/globe
       link: https://tileverse.io
+    - icon: brand/parquetry
+      link: https://parquetry.io
+      name: "Parquetry: Parquet and GeoParquet for Java"

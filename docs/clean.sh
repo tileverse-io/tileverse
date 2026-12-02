@@ -1,46 +1,16 @@
 #!/bin/bash
 set -e
 
-# Clean build script for the Tileverse documentation
-# This script removes all generated files and build artifacts
+# Removes the built site and the generated diagrams. The virtual environment stays.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# Change to the directory where the script is located
 cd "${SCRIPT_DIR}"
 
-echo "🧹 Cleaning Tileverse Documentation"
-echo "=============================================="
+echo "Cleaning the Tileverse documentation build"
 
-# Remove built site
-if [ -d "site" ]; then
-    echo "🗑️  Removing built site directory..."
-    rm -rf site/
-    echo "✅ Site directory removed"
-else
-    echo "ℹ️  No site directory to remove"
-fi
+rm -rf site/
+find structurizr/exports -name "*.puml" -delete 2>/dev/null || true
+rm -f src/assets/images/storage/structurizr-*.svg
 
-# Remove generated diagrams (preserving .gitkeep)
-if [ -d "structurizr/exports" ]; then
-    echo "🗑️  Removing generated diagram exports..."
-    find structurizr/exports/ -name "*.puml" -delete 2>/dev/null || true
-    echo "✅ Diagram exports removed"
-else
-    echo "ℹ️  No diagram exports to remove"
-fi
-
-# Remove SVG files from src/assets
-if [ -d "src/assets/images/storage" ]; then
-    echo "🗑️  Removing SVG diagrams from src/assets..."
-    rm -f src/assets/images/storage/structurizr-*.svg
-    echo "✅ Src assets SVG files removed"
-else
-    echo "ℹ️  No src assets SVG files to remove"
-fi
-
-echo ""
-echo "✅ Cleanup completed!"
-echo ""
-echo "💡 To rebuild everything: ./build.sh"
-echo "🚀 To start development server: ./serve.sh"
+echo "Done. Rebuild with ./build.sh"

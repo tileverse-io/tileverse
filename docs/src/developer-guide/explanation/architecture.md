@@ -4,7 +4,7 @@ Tileverse is a set of loosely coupled libraries. Each module works on its own, f
 
 ## Module map
 
-The Tileverse monorepo ships ten library modules and two BOMs. Two foundation modules hold the code shared by the others: `tileverse-io` has the byte buffer pool and the stream and channel adapters over buffers, and `tileverse-cache` has the in-memory caches. `tileverse-io-ffm` has a pool of native memory segments, and is the one module requiring Java 25. Three modules are independent of each other: `tileverse-storage`, `tileverse-vectortiles` and `tileverse-tilematrixset`. `tileverse-tilestore` builds on the format and grid libraries. `tileverse-compression` holds the gzip, Brotli and Zstandard codecs and takes its buffers from `tileverse-io`. The archive readers `tileverse-pmtiles` and `tileverse-versatiles` depend on all the others (`tileverse-storage` for I/O, `tileverse-cache` for their caches of parsed directories and indexes, `tileverse-compression` for decompression, `tileverse-vectortiles` for MVT decoding, `tileverse-tilematrixset` for grid math, `tileverse-tilestore` for the high-level tile-store wrappers).
+The Tileverse monorepo ships eleven library modules and two BOMs. Two foundation modules hold the code shared by the others: `tileverse-io` has the byte buffer pool and the stream and channel adapters over buffers, and `tileverse-cache` has the in-memory caches. `tileverse-io-ffm` has a pool of native memory segments, and is the one module requiring Java 25. Three modules are independent of each other: `tileverse-storage`, `tileverse-vectortiles` and `tileverse-tilematrixset`. `tileverse-tilestore` builds on the format and grid libraries. `tileverse-compression` holds the gzip, Brotli and Zstandard codecs and takes its buffers from `tileverse-io`. The archive readers `tileverse-pmtiles` and `tileverse-versatiles` depend on six of the others (`tileverse-storage` for I/O, `tileverse-cache` for their caches of parsed directories and indexes, `tileverse-compression` for decompression, `tileverse-vectortiles` for MVT decoding, `tileverse-tilematrixset` for grid math, `tileverse-tilestore` for the high-level tile-store wrappers). The COG reader `tileverse-cog` depends on `tileverse-storage` for I/O, `tileverse-cache` for its caches of parsed directories and tile indexes, and `tileverse-io` for byte ranges.
 
 ```mermaid
 graph TD
@@ -32,6 +32,7 @@ graph TD
     subgraph "Composed Modules"
         PMT[tileverse-pmtiles]
         VER[tileverse-versatiles]
+        COG[tileverse-cog]
     end
 
     App --> ST
@@ -40,6 +41,7 @@ graph TD
     App --> TS
     App --> PMT
     App --> VER
+    App --> COG
     App --> FFM
 
     ST --> IO
@@ -64,6 +66,10 @@ graph TD
     VER --> TS
     VER --> CMP
     VER --> CACHE
+
+    COG --> ST
+    COG --> CACHE
+    COG --> IO
 ```
 
 ## System context
@@ -76,7 +82,7 @@ The Tileverse system sits between consumer applications and five external storag
 
 ![Tileverse Container View](../../assets/images/storage/structurizr-Containers.svg)
 
-The library modules, their dependencies on each other, and their dependencies on the external storage systems. `tileverse-pmtiles` and `tileverse-versatiles` depend on every other Tileverse module; `tileverse-tilestore` brings the format-agnostic `TileStore<T>` abstraction; the four storage containers (`-core`, `-s3`, `-azure`, `-gcs`) compose under `-all` for callers that want every backend at once.
+The library modules, their dependencies on each other, and their dependencies on the external storage systems. `tileverse-pmtiles` and `tileverse-versatiles` depend on the storage, cache, compression, vector tile, tile matrix set and tile store modules; `tileverse-cog` depends on the storage, cache and I/O modules; `tileverse-tilestore` brings the format-agnostic `TileStore<T>` abstraction; the four storage containers (`-core`, `-s3`, `-azure`, `-gcs`) compose under `-all` for callers that want every backend at once.
 
 Per-module C4 component views are embedded in each library's section:
 
@@ -94,7 +100,7 @@ All C4 diagrams are generated from `docs/structurizr/workspace.dsl` and `docs/st
 - **I/O stays separate from formats.** A format library, such as a GeoTIFF reader, should not implement its own S3 client. `Storage` provides the container API, and its `RangeReader` the byte-range reads of single files.
 - **Grid math needs no GIS library.** `tileverse-tilematrixset` computes tile coordinates and bounding boxes with no GIS or I/O library; it depends on Jackson for its JSON encoding. A tile server can use it whatever its data source.
 - **Codecs do no I/O.** `tileverse-vectortiles` converts between the protobuf encoding and JTS geometries.
-- **Archive readers compose the rest.** `tileverse-pmtiles` and `tileverse-versatiles` read through a `RangeReader`, use the tile matrix set for the grid, and decode tiles with the vector tile codec or `javax.imageio`.
+- **Archive readers compose the rest.** `tileverse-pmtiles` and `tileverse-versatiles` read through a `RangeReader`, use the tile matrix set for the grid, and decode tiles with the vector tile codec or `javax.imageio`. `tileverse-cog` reads through a `RangeReader` as well, and leaves the decoding of pixels to a TIFF `ImageReader` of `javax.imageio`.
 
 ## Reading a tile
 
@@ -127,6 +133,7 @@ The Module column names the modules declaring each dependency.
 | **[Brotli decoder](https://github.com/google/brotli)** | Pure-Java Brotli decoder, used without Brotli4j or when its native library cannot load | `compression` |
 | **[jlibdeflate](https://github.com/fulcrumgenomics/jlibdeflate)** | Native gzip decoder (libdeflate) for tiles, directories and metadata; the JDK decodes gzip when its native library cannot load | `compression` |
 | **[zstd-jni](https://github.com/luben/zstd-jni)** | Native Zstandard codec | `compression` |
+| **[imageio-ext](https://github.com/geosolutions-it/imageio-ext)** TIFF | `ImageIO` reader for BigTIFF, decodes the pixel windows of COGs; optional: used when the application adds it | `cog` |
 | **[SLF4J](https://www.slf4j.org/)** | Logging abstraction | All |
 
 The cloud SDKs come only with the storage module of their backend:

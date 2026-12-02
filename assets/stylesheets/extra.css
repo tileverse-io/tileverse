@@ -1,177 +1,115 @@
-/* Custom styles for Tileverse Range Reader documentation */
+/*
+ * Tileverse brand colors, on top of the Zensical theme.
+ * It follows the layout of the extra.css of parquetry.io, to keep the two sites alike.
+ * Parquetry is brown / deep green / lime, Tileverse is blue / navy / amber.
+ * The palette matches the Tileverse mark and the COG plugin icon.
+ *
+ * Contrast ratios of the pairs below (WCAG, 4.5 is the minimum for body text):
+ *   header text        #f5f8fb on #1f4e79   8.1
+ *   light scheme link  #2a6bb0 on #ffffff   5.5
+ *   light link hover   #a85d08 on #ffffff   5.0
+ *   dark scheme text   #e3e8ee on #121c27  14.0
+ *   dark scheme link   #f29d38 on #121c27   7.9
+ *   dark link in code  #f29d38 on #1a2735   7.0
+ *   experimental badge #121c27 on #f29d38   7.9
+ *   stable badge       #ffffff on #2e6b3a   6.4
+ *
+ * The amber is never used as a text color on a light background: its ratio on white is 2.2.
+ * Light-scheme hover uses the darker #a85d08 instead.
+ */
 
-/* Color scheme customization */
 :root {
-  --md-primary-fg-color: #2563eb;
-  --md-primary-fg-color--light: #3b82f6;
-  --md-primary-fg-color--dark: #1d4ed8;
-  --md-accent-fg-color: #2563eb;
+  --tv-blue: #1f4e79;
+  --tv-blue-light: #2a6bb0;
+  --tv-blue-dark: #163a5c;
+  --tv-amber: #f29d38;
+  --tv-amber-hover: #a85d08;
+  --tv-navy: #121c27;
+  --tv-navy-raised: #1a2735;
+  --tv-offwhite: #f5f8fb;
 }
 
-/* Card grid layout for index pages */
-.grid.cards {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
-  gap: 1rem;
-  margin: 1.5rem 0;
+[data-md-color-primary="custom"] {
+  --md-primary-fg-color: var(--tv-blue);
+  --md-primary-fg-color--light: var(--tv-blue-light);
+  --md-primary-fg-color--dark: var(--tv-blue-dark);
+  --md-primary-bg-color: var(--tv-offwhite);
+  --md-primary-bg-color--light: rgba(245, 248, 251, 0.7);
 }
 
-.grid.cards > .card {
-  border: 1px solid var(--md-default-fg-color--lightest);
-  border-radius: 0.25rem;
-  padding: 1.5rem;
-  transition: border-color 0.125s, box-shadow 0.125s;
+[data-md-color-scheme="default"] {
+  --md-accent-fg-color: var(--tv-amber-hover);
+  --md-accent-fg-color--transparent: rgba(242, 157, 56, 0.1);
+  --md-typeset-a-color: var(--tv-blue-light);
 }
 
-.grid.cards > .card:hover {
-  border-color: var(--md-accent-fg-color);
-  box-shadow: 0 4px 8px rgba(0, 0, 0, 0.1);
-}
-
-/* Performance table styling */
-.performance-table {
-  width: 100%;
-  border-collapse: collapse;
-  margin: 1rem 0;
-}
-
-.performance-table th,
-.performance-table td {
-  padding: 0.75rem;
-  text-align: left;
-  border-bottom: 1px solid var(--md-default-fg-color--lightest);
-}
-
-.performance-table th {
-  font-weight: 600;
-  background-color: var(--md-default-bg-color);
-}
-
-/* Code block enhancements */
-.highlight .filename {
-  background-color: var(--md-code-bg-color);
-  color: var(--md-code-fg-color);
-  padding: 0.5rem 1rem;
-  border-top-left-radius: 0.25rem;
-  border-top-right-radius: 0.25rem;
-  font-family: var(--md-code-font);
-  font-size: 0.875rem;
-  font-weight: 500;
-}
-
-/* Architecture diagram styling */
-.architecture-diagram {
-  text-align: center;
-  margin: 2rem 0;
-}
-
-.architecture-diagram img {
-  max-width: 100%;
-  height: auto;
-  border: 1px solid var(--md-default-fg-color--lightest);
-  border-radius: 0.25rem;
-}
-
-/* Module badge styling */
-.module-badge {
-  display: inline-block;
-  padding: 0.25rem 0.5rem;
-  font-size: 0.75rem;
-  font-weight: 500;
-  color: white;
-  border-radius: 0.25rem;
-  margin-right: 0.5rem;
-}
-
-.module-badge.core {
-  background-color: #2563eb;
-}
-
-.module-badge.cloud {
-  background-color: #f59e0b;
-}
-
-.module-badge.benchmarks {
-  background-color: #64748b;
-}
-
-/* API reference styling */
-.api-method {
-  border-left: 4px solid var(--md-accent-fg-color);
-  padding-left: 1rem;
-  margin: 1rem 0;
-}
-
-.api-method-signature {
-  font-family: var(--md-code-font);
-  background-color: var(--md-code-bg-color);
-  padding: 0.5rem;
-  border-radius: 0.25rem;
-  margin-bottom: 0.5rem;
-}
-
-/* Quality attributes styling */
-.quality-tree {
-  margin: 1.5rem 0;
-}
-
-.quality-tree ul {
-  list-style-type: none;
-  padding-left: 1.5rem;
-}
-
-.quality-tree > ul {
-  padding-left: 0;
-}
-
-.quality-tree li {
-  margin: 0.5rem 0;
-  position: relative;
-}
-
-.quality-tree li:before {
-  content: "▸";
-  position: absolute;
-  left: -1rem;
-  color: var(--md-accent-fg-color);
-}
-
-/* Responsive design */
-@media screen and (max-width: 768px) {
-  .grid.cards {
-    grid-template-columns: 1fr;
-  }
-  
-  .architecture-diagram {
-    margin: 1rem 0;
-  }
-}
-
-/* Dark mode adjustments */
 [data-md-color-scheme="slate"] {
-  .grid.cards > .card {
-    border-color: var(--md-default-fg-color--lightest);
-    background-color: var(--md-default-bg-color);
-  }
-  
-  .performance-table th {
-    background-color: var(--md-code-bg-color);
-  }
+  --md-default-bg-color: var(--tv-navy);
+  --md-default-fg-color: #e3e8ee;
+  --md-code-bg-color: var(--tv-navy-raised);
+  --md-code-fg-color: #d3dae2;
+  --md-footer-bg-color: #0c131b;
+  --md-accent-fg-color: var(--tv-offwhite);
+  --md-accent-fg-color--transparent: rgba(242, 157, 56, 0.1);
+  --md-typeset-a-color: var(--tv-amber);
 }
 
-/* Print styles */
-@media print {
-  .grid.cards {
-    display: block;
-  }
-  
-  .grid.cards > .card {
-    break-inside: avoid;
-    margin-bottom: 1rem;
-  }
-  
-  .architecture-diagram img {
-    max-width: 100%;
-    page-break-inside: avoid;
-  }
+/*
+ * The theme colors the header like the page. The brand header is blue in both
+ * schemes: the header logo is the light version of the mark (tileverse-mark.svg),
+ * which needs a dark background behind it.
+ */
+.md-header,
+.md-tabs {
+  background-color: var(--tv-blue);
+  color: var(--tv-offwhite);
+}
+
+.md-header .md-search__button {
+  background-color: rgba(245, 248, 251, 0.14);
+  color: var(--tv-offwhite);
+}
+
+.md-header .md-search__button:hover {
+  background-color: rgba(245, 248, 251, 0.24);
+  color: var(--tv-offwhite);
+}
+
+/* The quadtree's smallest cells blur at the default 1.2rem: show the mark larger. */
+.md-header__button.md-logo img,
+.md-header__button.md-logo svg {
+  height: 1.7rem;
+  width: 1.7rem;
+}
+
+/* The active tab gets the amber underline of the mark's single tile. */
+.md-tabs__item--active {
+  border-bottom: 0.1rem solid var(--tv-amber);
+}
+
+/* Stability labels, same classes and semantics as Parquetry */
+.status-badge {
+  display: inline-block;
+  padding: 0.05rem 0.5rem;
+  border-radius: 0.8rem;
+  font-size: 0.7rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.status-badge--stable {
+  background-color: #2e6b3a;
+  color: #ffffff;
+}
+
+.status-badge--experimental {
+  background-color: var(--tv-amber);
+  color: var(--tv-navy);
+}
+
+/* Generated C4 diagrams have a white background: keep it in the dark scheme too. */
+.md-typeset img[src*="structurizr-"] {
+  background-color: #ffffff;
+  border-radius: 0.2rem;
+  padding: 0.5rem;
 }

@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32" role="img" aria-label="Tileverse">
+  <g fill="#f5f8fb">
+    <rect x="3" y="3" width="12" height="12" rx="1.2"/>
+    <rect x="3" y="17" width="12" height="12" rx="1.2"/>
+    <rect x="17" y="17" width="12" height="12" rx="1.2"/>
+  </g>
+  <g fill="#9cc6ea">
+    <rect x="17" y="3" width="5.5" height="5.5" rx="0.7"/>
+    <rect x="17" y="9.5" width="5.5" height="5.5" rx="0.7"/>
+    <rect x="23.5" y="9.5" width="5.5" height="5.5" rx="0.7"/>
+  </g>
+  <g fill="#6fa8dc">
+    <rect x="23.5" y="3" width="2.25" height="2.25" rx="0.3"/>
+    <rect x="23.5" y="6.25" width="2.25" height="2.25" rx="0.3"/>
+    <rect x="26.75" y="6.25" width="2.25" height="2.25" rx="0.3"/>
+  </g>
+  <rect x="26.75" y="3" width="2.25" height="2.25" rx="0.3" fill="#f29d38"/>
+</svg>

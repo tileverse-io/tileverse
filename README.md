@@ -132,7 +132,9 @@ A **supporter** is anyone who contributes to the project in any way, through cod
 
 ### Organizations
 
-[![Multivers.io](docs/src/assets/images/supporters/logo-multiversio-readme.png)](https://www.multivers.io/)
+[![Multivers.io](docs/src/assets/images/supporters/logo-multiversio.svg)](https://www.multivers.io/)
+
+[![camptocamp.com](docs/src/assets/images/supporters/logo-camptocamp-readme.png)](https://www.camptocamp.com/)
 
 ### Individuals
 

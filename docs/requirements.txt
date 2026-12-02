@@ -1,14 +1,3 @@
-# MkDocs and core dependencies
-mkdocs>=1.5.0,<2.0.0
-mkdocs-material>=9.4.0,<10.0.0
-
-# Markdown extensions
-pymdown-extensions>=11.0.1,<12.0.0
-
-# Plugins
-mkdocs-minify-plugin>=0.7.0,<1.0.0
-mkdocs-redirects>=1.2.0,<2.0.0
-
-# Optional: Additional useful plugins
-# mkdocs-git-revision-date-localized-plugin>=1.2.0,<2.0.0
-# mkdocs-awesome-pages-plugin>=2.9.0,<3.0.0
+# Zensical: the static site generator of the documentation. It reads mkdocs.yml
+# and bundles the Markdown extensions, the search, redirects and minify features.
+zensical>=0.1.1,<0.2

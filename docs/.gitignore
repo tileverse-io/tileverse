@@ -1,5 +1,6 @@
 # Documentation build artifacts
 .venv/
+site/
 src/assets/images/storage/structurizr-*.svg
 structurizr/exports/
 superpowers

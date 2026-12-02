@@ -1,103 +1,63 @@
 #!/bin/bash
 set -e
 
-# Documentation build script for Tileverse
-# This script sets up a virtual environment and builds the complete documentation
-# for all Tileverse modules: Storage, PMTiles, Vector Tiles, Tile Matrix Set and Tile Store
+# Builds the Tileverse documentation site end to end:
+# Python virtual environment, C4 diagrams, then the static site.
+#
+# GOOGLE_ANALYTICS_KEY, a Google Analytics measurement ID, adds analytics to the
+# pages. The deploy job sets it; local builds leave it out.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VENV_DIR="${SCRIPT_DIR}/.venv"
 
-# Change to the directory where the script is located
-cd "${SCRIPT_DIR}"
+main() {
+    cd "${SCRIPT_DIR}"
+    echo "Building the Tileverse documentation"
 
-echo "🏗️  Building Tileverse Documentation"
-echo "====================================="
+    check_dependencies
+    prepare_python_environment
+    generate_diagrams
+    build_site
 
-# Function to check if command exists
-command_exists() {
-    command -v "$1" >/dev/null 2>&1
+    echo ""
+    echo "Documentation built at ${SCRIPT_DIR}/site/"
+    echo "Serve it locally with ./serve.sh"
 }
 
-# Check required dependencies
-echo "🔍 Checking dependencies..."
+check_dependencies() {
+    require_command python3 "Python 3 is required"
+    require_command docker "Docker is required to generate the diagrams"
+}
 
-if ! command_exists python3; then
-    echo "❌ Python 3 is required but not installed"
-    exit 1
-fi
+require_command() {
+    if ! command -v "$1" >/dev/null 2>&1; then
+        echo "ERROR: $2"
+        exit 1
+    fi
+}
 
-if ! command_exists docker; then
-    echo "❌ Docker is required for diagram generation but not installed"
-    exit 1
-fi
+prepare_python_environment() {
+    echo ""
+    echo "Preparing the Python virtual environment at ${VENV_DIR}"
+    if [ ! -d "${VENV_DIR}" ]; then
+        python3 -m venv "${VENV_DIR}"
+    fi
+    source "${VENV_DIR}/bin/activate"
+    python -m pip install --quiet --upgrade pip
+    pip install --quiet -r requirements.txt
+}
 
-echo "✅ All required dependencies found"
+generate_diagrams() {
+    echo ""
+    echo "Generating the C4 diagrams"
+    "${SCRIPT_DIR}/structurizr/structurizr-generate-diagrams.sh"
+}
 
-# Create and activate virtual environment
-echo ""
-echo "🐍 Setting up Python virtual environment..."
+build_site() {
+    echo ""
+    echo "Building the site"
+    zensical --version
+    zensical build --clean --strict
+}
 
-if [ ! -d "$VENV_DIR" ]; then
-    echo "Creating new virtual environment..."
-    python3 -m venv "$VENV_DIR"
-else
-    echo "Using existing virtual environment..."
-fi
-
-# Activate virtual environment
-echo "Activating virtual environment: $VENV_DIR"
-source "$VENV_DIR/bin/activate"
-
-# Verify we're in the virtual environment
-if [[ "$VIRTUAL_ENV" != "$VENV_DIR" ]]; then
-    echo "❌ Failed to activate virtual environment"
-    exit 1
-fi
-
-echo "✅ Virtual environment activated: $VIRTUAL_ENV"
-
-# Upgrade pip and install dependencies
-echo "📦 Installing Python dependencies..."
-python -m pip install --upgrade pip
-pip install -r requirements.txt
-
-echo "✅ Python environment ready"
-
-# Generate C4 model diagrams
-echo ""
-echo "📊 Generating C4 model diagrams..."
-
-cd structurizr
-
-# Make scripts executable
-chmod +x *.sh
-
-# Generate diagrams
-echo "🔄 Running Structurizr diagram generation..."
-./structurizr-generate-diagrams.sh
-
-echo "✅ Diagram generation completed"
-
-# Return to docs directory
-cd "$SCRIPT_DIR"
-
-# Validate MkDocs configuration
-echo ""
-echo "🔧 Validating MkDocs configuration..."
-mkdocs --version
-
-# Build documentation
-echo ""
-echo "📚 Building documentation..."
-mkdocs build --verbose --strict
-
-echo ""
-echo "✅ Documentation build completed successfully!"
-echo ""
-echo "📁 Built site location: ${SCRIPT_DIR}/site/"
-echo "🌐 To serve locally: mkdocs serve"
-echo "🔄 To clean build: rm -rf site/ && ./build.sh"
-echo ""
-echo "💡 Remember to activate the virtual environment for future runs:"
-echo "   source .venv/bin/activate"
+main "$@"

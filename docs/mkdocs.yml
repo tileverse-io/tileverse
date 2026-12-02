@@ -9,6 +9,7 @@ docs_dir: src
 
 theme:
   name: material
+  custom_dir: overrides
   logo: assets/images/tileverse-logo.svg
   favicon: assets/images/favicon.ico
   features:
@@ -162,9 +163,11 @@ nav:
       - Architecture: developer-guide/explanation/architecture.md
 
 extra:
+  # The deploy job sets GOOGLE_ANALYTICS_KEY from the repository variable of the same name. Local and pull request
+  # builds have no key, and overrides/main.html then leaves the analytics out of the pages.
   analytics:
     provider: google
-    property: G-510Y1KN03V
+    property: !ENV GOOGLE_ANALYTICS_KEY
   version:
     provider: mike
   social:

@@ -10,7 +10,7 @@ docs_dir: src
 theme:
   name: material
   custom_dir: overrides
-  logo: assets/images/tileverse-logo.svg
+  logo: assets/images/tileverse-mark.svg
   favicon: assets/images/favicon.ico
   features:
     - navigation.tabs
@@ -24,15 +24,15 @@ theme:
   palette:
     - media: "(prefers-color-scheme: light)"
       scheme: default
-      primary: blue
-      accent: blue
+      primary: custom
+      accent: custom
       toggle:
         icon: material/brightness-7
         name: Switch to dark mode
     - media: "(prefers-color-scheme: dark)"
       scheme: slate
-      primary: blue
-      accent: blue
+      primary: custom
+      accent: custom
       toggle:
         icon: material/brightness-4
         name: Switch to light mode
@@ -41,12 +41,9 @@ theme:
     code: JetBrains Mono
   icon:
     repo: fontawesome/brands/github
-  
+
 extra_css:
   - assets/stylesheets/extra.css
-
-extra_javascript:
-  - assets/javascripts/logo-link.js
 
 markdown_extensions:
   - admonition

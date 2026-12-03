@@ -108,6 +108,8 @@ The colors and the logo come from the Tileverse brand identity. `src/assets/styl
 | `favicon-16.svg` | A simplified mark, because the smallest tiles do not survive 16 pixels |
 | `favicon.ico` | 16, 32 and 48 pixel layers |
 | `apple-touch-icon.png` | 180 pixels, square corners |
+| `social-preview.svg`, `.png` | The 1280 by 640 pixel image shown when a link to the GitHub repository is shared, uploaded under Settings, General, Social preview |
+| `avatar.svg`, `.png` | The 500 pixel profile picture of the GitHub organization: the header logo on the brand blue |
 
 `favicon.ico` and `apple-touch-icon.png` are derived files. Regenerate them after changing an SVG, from `src/assets/images/`:
 
@@ -121,6 +123,15 @@ magick /tmp/favicon-16.png /tmp/favicon-32.png /tmp/favicon-48.png favicon.ico
 sed -E 's/ rx="5.75" ry="5.75"//' favicon.svg > /tmp/touch.svg
 rsvg-convert -w 180 -h 180 /tmp/touch.svg -o apple-touch-icon.png
 ```
+
+GitHub does not accept SVG for the social preview and the profile picture. Upload the PNG files, and upload them again after regenerating them:
+
+```bash
+rsvg-convert -w 1280 -h 640 social-preview.svg -o social-preview.png
+rsvg-convert -w 500 -h 500 avatar.svg -o avatar.png
+```
+
+The text of the social preview is drawn with the fonts installed on the machine, Inter if present, otherwise Helvetica Neue. The committed PNG is the uploaded image.
 
 The footer links to [parquetry.io](https://parquetry.io) with the 16 pixel favicon of Parquetry, copied to `overrides/.icons/brand/parquetry.svg`. Its own background square keeps it readable on the light and the dark footer. Zensical caches the icons of `overrides/.icons/` in `.cache/` and does not watch them: after changing one, remove `.cache/` and restart `./serve.sh`.
 

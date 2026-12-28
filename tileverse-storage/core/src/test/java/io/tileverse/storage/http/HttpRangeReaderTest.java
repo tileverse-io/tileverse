@@ -55,6 +55,7 @@ import java.util.stream.Stream;
 import lombok.extern.slf4j.Slf4j;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
@@ -73,9 +74,16 @@ class HttpRangeReaderTest {
 
     // Loopback only: a wildcard socket may share its port with an IPv4 listener of another process, and that
     // listener then receives the requests.
+    //
+    // No HTTP/2 on Windows: the JDK client may lose bytes of a large first answer there, while it upgrades the
+    // connection. The other systems cover HTTP/2.
     @RegisterExtension
     WireMockExtension wm = WireMockExtension.newInstance()
-            .options(wireMockConfig().dynamicPort().bindAddress("127.0.0.1").extensions(answersInProgress))
+            .options(wireMockConfig()
+                    .dynamicPort()
+                    .bindAddress("127.0.0.1")
+                    .http2PlainDisabled(OS.WINDOWS.isCurrentOs())
+                    .extensions(answersInProgress))
             .build();
 
     private URI testUri;

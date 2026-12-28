@@ -259,6 +259,77 @@ class HttpRangeReaderMultiRangeTest {
         wm.verify(1, getRequestedFor(urlEqualTo(TEST_PATH)).withHeader("Range", matching("bytes=.*,.*")));
     }
 
+    /** A 200 to a group past the end of the object is no refusal: the reader keeps sending multi-range GETs. */
+    @Test
+    void groupPastTheEndAnsweredWhole() throws IOException {
+        wm.stubFor(get(urlEqualTo(TEST_PATH))
+                .withHeader("Range", equalTo("bytes=5000-5009,600000-600009"))
+                .willReturn(aResponse()
+                        .withStatus(200)
+                        .withHeader("Content-Type", "application/octet-stream")
+                        .withHeader("Content-Length", "1000")
+                        .withBody(slice(0, 1000))));
+        stubMultiRangeGet(new long[][] {{0, 100}, {600_000, 200}}, new long[][] {{0, 100}, {600_000, 200}});
+        List<RangeRequest> pastTheEnd = batchOf(new long[][] {{5_000, 10}, {600_000, 10}});
+
+        BatchReadResult result = reader.readRanges(pastTheEnd);
+
+        assertThat(counts(result)).containsExactly(0, 0);
+        assertThat(result.fetches()).as("one multi-range GET").isEqualTo(1);
+        List<RangeRequest> next = batchOf(new long[][] {{0, 100}, {600_000, 200}});
+        assertContents(next, counts(reader.readRanges(next)));
+        wm.verify(2, getRequestedFor(urlEqualTo(TEST_PATH)).withHeader("Range", matching("bytes=.*,.*")));
+        wm.verify(2, getRequestedFor(urlEqualTo(TEST_PATH)));
+    }
+
+    /** Without a Content-Length, the object size told by an earlier answer decides. */
+    @Test
+    void groupPastAKnownEnd() throws IOException {
+        stubSingleRangeGet(0, 100);
+        wm.stubFor(get(urlEqualTo(TEST_PATH))
+                .withHeader("Range", equalTo("bytes=2000000-2000009,3000000-3000009"))
+                .willReturn(aResponse()
+                        .withStatus(200)
+                        .withHeader("Content-Type", "application/octet-stream")
+                        .withBody(slice(0, FILE_SIZE))));
+        stubMultiRangeGet(new long[][] {{0, 100}, {600_000, 200}}, new long[][] {{0, 100}, {600_000, 200}});
+        reader.readRange(0, 100, ByteBuffer.allocate(100));
+        List<RangeRequest> pastTheEnd = batchOf(new long[][] {{2_000_000, 10}, {3_000_000, 10}});
+
+        BatchReadResult result = reader.readRanges(pastTheEnd);
+
+        assertThat(counts(result)).containsExactly(0, 0);
+        assertThat(result.fetches()).as("one multi-range GET").isEqualTo(1);
+        List<RangeRequest> next = batchOf(new long[][] {{0, 100}, {600_000, 200}});
+        assertContents(next, counts(reader.readRanges(next)));
+        wm.verify(2, getRequestedFor(urlEqualTo(TEST_PATH)).withHeader("Range", matching("bytes=.*,.*")));
+        wm.verify(0, headRequestedFor(urlEqualTo(TEST_PATH)));
+    }
+
+    /** A 200 shorter than the known object is a refusal: the fetches are read with GETs of their own. */
+    @Test
+    void groupInsideKnownSizeShort() {
+        stubSingleRangeGet(0, 100);
+        stubSingleRangeGet(5_000, 10);
+        stubSingleRangeGet(600_000, 10);
+        wm.stubFor(get(urlEqualTo(TEST_PATH))
+                .withHeader("Range", equalTo("bytes=5000-5009,600000-600009"))
+                .willReturn(aResponse()
+                        .withStatus(200)
+                        .withHeader("Content-Type", "text/html")
+                        .withHeader("Content-Length", "50")
+                        .withBody(new byte[50])));
+        reader.readRange(0, 100, ByteBuffer.allocate(100));
+        List<RangeRequest> requests = batchOf(new long[][] {{5_000, 10}, {600_000, 10}});
+
+        int[] counts = counts(reader.readRanges(requests));
+
+        assertContents(requests, counts);
+        List<RangeRequest> next = batchOf(new long[][] {{5_000, 10}, {600_000, 10}});
+        assertContents(next, counts(reader.readRanges(next)));
+        wm.verify(1, getRequestedFor(urlEqualTo(TEST_PATH)).withHeader("Range", matching("bytes=.*,.*")));
+    }
+
     /**
      * Batches answered with the single range {@code 0-99}, leaving out the range {@code 600000-600199} before the end
      * of the object. Each row names a batch and the Range header of its multi-range GET.

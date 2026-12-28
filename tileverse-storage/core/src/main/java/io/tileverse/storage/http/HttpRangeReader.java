@@ -90,8 +90,9 @@ final class HttpRangeReader extends AbstractRangeReader implements RangeReader {
             Pattern.compile("boundary=(?:\"([^\"]+)\"|([^;\\s]+))", Pattern.CASE_INSENSITIVE);
 
     /**
-     * Set once a server answers a multi-range GET with 200, or with a single range not holding every fetch starting
-     * before the end of the object; from then on batches run one GET per fetch.
+     * Set once a server refuses a multi-range GET. A refusal is a 200 while a range starts before the end of the object
+     * or the end is unknown, or a single range not holding every fetch starting before the end of the object. From then
+     * on batches run one GET per fetch.
      */
     private volatile boolean multiRangeUnsupported;
 
@@ -197,15 +198,19 @@ final class HttpRangeReader extends AbstractRangeReader implements RangeReader {
      * fetches by {@code Content-Range} (parts may arrive reordered or coalesced). A single-range 206 holding every
      * fetch starting before the end of the object is consumed by streaming with gap skips.
      *
-     * <p>A 200, or a single-range 206 not holding every fetch starting before the end of the object, closes the body
-     * unread, restores the target positions, and re-runs the whole batch through the batched-read template (one GET per
-     * planned fetch); the reader remembers the refusal and skips multi-range GETs from then on. A fetch missing from a
-     * 206 answer, or cut short before the end of the object, is read with a GET of its own; one starting at or past the
-     * object size reported by the parts reads as end of file. A 416 may reject the whole group for a single range past
-     * the end: the fetches starting before the object size (from the 416's {@code Content-Range}, or the size already
-     * known) are read with GETs of their own, and the others report 0 like the single-read 416 translation. With no
-     * size known, every fetch of the group gets a GET of its own. Size, ETag, and Last-Modified are captured from the
-     * first multipart response like from single-range responses.
+     * <p>Some servers ignore ranges past the end of the object and answer 200 with the whole object. When all the
+     * fetches of the group start at or past the end, they report 0, as they do after a 416. The end is the larger of
+     * the {@code Content-Length} of the 200 and the size already known, or the only one of them available.
+     *
+     * <p>Any other 200, or a single-range 206 not holding every fetch starting before the end of the object, closes the
+     * body unread, restores the target positions, and re-runs the whole batch through the batched-read template (one
+     * GET per planned fetch); the reader remembers the refusal and skips multi-range GETs from then on. A fetch missing
+     * from a 206 answer, or cut short before the end of the object, is read with a GET of its own; one starting at or
+     * past the object size reported by the parts reads as end of file. A 416 may reject the whole group for a single
+     * range past the end: the fetches starting before the object size (from the 416's {@code Content-Range}, or the
+     * size already known) are read with GETs of their own, and the others report 0 like the single-read 416
+     * translation. With no size known, every fetch of the group gets a GET of its own. Size, ETag, and Last-Modified
+     * are captured from the first multipart response like from single-range responses.
      *
      * <p>A policy with merging disabled ({@link CoalescingPolicy#maxGapBytes()} negative) routes the whole batch
      * through the batched-read template instead, one GET per planned fetch, in request order and duplicates included.
@@ -326,7 +331,8 @@ final class HttpRangeReader extends AbstractRangeReader implements RangeReader {
         }
         if (statusCode == 200) {
             ResponseBodies.closeQuietly(response);
-            throw new MultiRangeRefused();
+            routeWholeObject(response, answer);
+            return;
         }
         if (statusCode != 206) {
             ResponseBodies.closeQuietly(response);
@@ -353,6 +359,58 @@ final class HttpRangeReader extends AbstractRangeReader implements RangeReader {
     }
 
     /**
+     * Records a 200 to a group starting at or past the end of the object as the end of file. Any other 200 refuses the
+     * multi-range GET.
+     */
+    private void routeWholeObject(HttpResponse<InputStream> wholeObject, GroupAnswer answer) {
+        PlannedFetch lowestFetch = answer.fetches().get(0);
+        long groupOffset = lowestFetch.range().offset();
+        OptionalLong objectSize = objectSizeOf(wholeObject);
+        if (!isAtOrPastEnd(groupOffset, objectSize)) {
+            throw new MultiRangeRefused();
+        }
+        answer.rangesNotSatisfiable(objectSize);
+    }
+
+    /**
+     * Returns whether {@code response} is a 200 to a range starting at or past the end of the object. Some servers
+     * ignore such a range and answer with the whole object instead of a 416. The answers to the rest of a range follow
+     * the rules of {@link AnsweredVersion} instead.
+     */
+    private boolean answersPastTheEndWithTheObject(HttpResponse<InputStream> response, long offset) {
+        if (response.statusCode() != 200) {
+            return false;
+        }
+        OptionalLong objectSize = objectSizeOf(response);
+        return isAtOrPastEnd(offset, objectSize);
+    }
+
+    /** Returns whether {@code offset} is at or past the end of the object, false when its size is unknown. */
+    private static boolean isAtOrPastEnd(long offset, OptionalLong objectSize) {
+        return objectSize.isPresent() && offset >= objectSize.getAsLong();
+    }
+
+    /**
+     * Returns the larger of the {@code Content-Length} of a 200 and the size already known to this reader, or the only
+     * one of them available. A negative {@code Content-Length} counts as absent.
+     *
+     * <p>A 200 may hold something other than the object, such as the login page of a proxy. Its length alone cannot
+     * tell that an object known to be larger has ended.
+     */
+    private OptionalLong objectSizeOf(HttpResponse<InputStream> wholeObject) {
+        OptionalLong known = knownSize();
+        OptionalLong declared = wholeObject.headers().firstValueAsLong(HttpHeaderNames.CONTENT_LENGTH);
+        if (declared.isEmpty() || declared.getAsLong() < 0) {
+            return known;
+        }
+        if (known.isEmpty()) {
+            return declared;
+        }
+        long larger = Math.max(declared.getAsLong(), known.getAsLong());
+        return OptionalLong.of(larger);
+    }
+
+    /**
      * Returns the object size given by a 416's {@code Content-Range} ("bytes &#42;/N"), or the size already known to
      * this reader when the header is absent.
      */
@@ -363,6 +421,11 @@ final class HttpRangeReader extends AbstractRangeReader implements RangeReader {
         if (reported.isPresent()) {
             return reported;
         }
+        return knownSize();
+    }
+
+    /** Returns the object size told by an earlier answer, without asking the server for it. */
+    private OptionalLong knownSize() {
         Metadata known = metadata.get();
         if (known == null) {
             return OptionalLong.empty();
@@ -586,11 +649,18 @@ final class HttpRangeReader extends AbstractRangeReader implements RangeReader {
      * read with further GETs, each landing after the bytes already read, until the range or the object ends. A GET of
      * the rest answered from another version of the object than the first answer fails the read with a
      * {@link TransientStorageException}.
+     *
+     * <p>A 200 to a range starting at or past the end of the object reads 0 bytes. If the range starts before the end,
+     * or the end is unknown, a 200 fails the read.
      */
     private int getRange(final long offset, final int length, RangeSink sink) throws IOException, InterruptedException {
 
         final long start = System.nanoTime();
         HttpResponse<InputStream> firstResponse = sendRangeRequest(offset, length);
+        if (answersPastTheEndWithTheObject(firstResponse, offset)) {
+            ResponseBodies.closeQuietly(firstResponse);
+            return 0;
+        }
         requireRangeAnswer(firstResponse, length);
         AnsweredVersion version = AnsweredVersion.of(firstResponse);
         RangeAnswer answer = readAnswer(firstResponse, offset, length, sink, 0);
@@ -889,8 +959,8 @@ final class HttpRangeReader extends AbstractRangeReader implements RangeReader {
     }
 
     /**
-     * What one group's response answered: the fetches answered whole by its parts, the object size reported by them or
-     * by a 416, and their payload. Confined to the thread reading the group.
+     * What one group's response answered: the fetches answered whole by its parts, the object size reported by them, by
+     * a 416 or by a 200, and their payload. Confined to the thread reading the group.
      */
     private static final class GroupAnswer {
         private final List<PlannedFetch> fetches;
@@ -926,7 +996,10 @@ final class HttpRangeReader extends AbstractRangeReader implements RangeReader {
             return answered[index];
         }
 
-        /** Records a 416 for the whole group: no fetch was answered, and those at or past the size read as EOF. */
+        /**
+         * Records a 416, or a 200 past the end of the object, for the whole group: no fetch was answered, and those at
+         * or past the size read as EOF.
+         */
         void rangesNotSatisfiable(OptionalLong reportedObjectSize) {
             objectSize = reportedObjectSize;
         }
@@ -944,7 +1017,7 @@ final class HttpRangeReader extends AbstractRangeReader implements RangeReader {
         }
 
         private boolean startsAtOrPastEnd(PlannedFetch fetch) {
-            return objectSize.isPresent() && fetch.range().offset() >= objectSize.getAsLong();
+            return isAtOrPastEnd(fetch.range().offset(), objectSize);
         }
     }
 

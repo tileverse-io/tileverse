@@ -623,6 +623,102 @@ class HttpRangeReaderTest {
         assertEquals(0, target.position());
     }
 
+    /** Some servers ignore a range past the end of the object and answer with the whole object instead of a 416. */
+    @Test
+    void pastTheEndAnsweredWhole() {
+        byte[] object = Arrays.copyOfRange(TEST_DATA, 0, 10_000);
+        wm.stubFor(get(urlEqualTo(TEST_PATH))
+                .withHeader("Range", equalTo("bytes=10000-10099"))
+                .willReturn(wholeObjectAnswerWithItsLength(object)));
+        ByteBuffer target = ByteBuffer.allocate(100);
+
+        int read = rangeReader.readRange(10_000, 100, target);
+
+        assertThat(read).isZero();
+        assertThat(target.position()).isZero();
+    }
+
+    /** Without a Content-Length, the object size told by an earlier answer decides. */
+    @Test
+    void pastAKnownEndAnsweredWhole() {
+        byte[] object = Arrays.copyOfRange(TEST_DATA, 0, 10_000);
+        wm.stubFor(get(urlEqualTo(TEST_PATH))
+                .withHeader("Range", equalTo("bytes=0-99"))
+                .willReturn(rangeAnswerWithObjectSize(0, 100, object.length)));
+        wm.stubFor(get(urlEqualTo(TEST_PATH))
+                .withHeader("Range", equalTo("bytes=20000-20099"))
+                .willReturn(wholeObjectAnswer(object)));
+        rangeReader.readRange(0, 100, ByteBuffer.allocate(100));
+        ByteBuffer target = ByteBuffer.allocate(100);
+
+        int read = rangeReader.readRange(20_000, 100, target);
+
+        assertThat(read).isZero();
+        assertThat(target.position()).isZero();
+        wm.verify(0, headRequestedFor(urlEqualTo(TEST_PATH)));
+    }
+
+    @Test
+    void insideTheObjectAnsweredWhole() {
+        byte[] object = Arrays.copyOfRange(TEST_DATA, 0, 10_000);
+        wm.stubFor(get(urlEqualTo(TEST_PATH))
+                .withHeader("Range", equalTo("bytes=9999-10098"))
+                .willReturn(wholeObjectAnswerWithItsLength(object)));
+        ByteBuffer target = ByteBuffer.allocate(100);
+
+        assertThatThrownBy(() -> rangeReader.readRange(9_999, 100, target))
+                .isInstanceOf(StorageException.class)
+                .hasMessageContaining("ignored the Range header");
+    }
+
+    /** A 200 shorter than the known object is no end of file: it may be the login page of a proxy. */
+    @Test
+    void insideAKnownSizeAnsweredShort() {
+        wm.stubFor(get(urlEqualTo(TEST_PATH))
+                .withHeader("Range", equalTo("bytes=0-99"))
+                .willReturn(rangeAnswerWithObjectSize(0, 100, 10_000)));
+        wm.stubFor(get(urlEqualTo(TEST_PATH))
+                .withHeader("Range", equalTo("bytes=5000-5099"))
+                .willReturn(wholeObjectAnswerWithItsLength(new byte[50])));
+        rangeReader.readRange(0, 100, ByteBuffer.allocate(100));
+        ByteBuffer target = ByteBuffer.allocate(100);
+
+        assertThatThrownBy(() -> rangeReader.readRange(5_000, 100, target))
+                .isInstanceOf(StorageException.class)
+                .hasMessageContaining("ignored the Range header");
+    }
+
+    /** A 200 longer than the known object: the object may have grown past the offset. */
+    @Test
+    void pastAKnownSizeAnsweredLonger() {
+        byte[] grownObject = Arrays.copyOfRange(TEST_DATA, 0, 30_000);
+        wm.stubFor(get(urlEqualTo(TEST_PATH))
+                .withHeader("Range", equalTo("bytes=0-99"))
+                .willReturn(rangeAnswerWithObjectSize(0, 100, 10_000)));
+        wm.stubFor(get(urlEqualTo(TEST_PATH))
+                .withHeader("Range", equalTo("bytes=20000-20099"))
+                .willReturn(wholeObjectAnswerWithItsLength(grownObject)));
+        rangeReader.readRange(0, 100, ByteBuffer.allocate(100));
+        ByteBuffer target = ByteBuffer.allocate(100);
+
+        assertThatThrownBy(() -> rangeReader.readRange(20_000, 100, target))
+                .isInstanceOf(StorageException.class)
+                .hasMessageContaining("ignored the Range header");
+    }
+
+    /** A negative Content-Length tells nothing about the end of the object. */
+    @Test
+    void negativeLengthAnsweredWhole() {
+        wm.stubFor(get(urlEqualTo(TEST_PATH))
+                .withHeader("Range", equalTo("bytes=1000-1099"))
+                .willReturn(wholeObjectAnswer(TEST_DATA).withHeader("Content-Length", "-1")));
+        ByteBuffer target = ByteBuffer.allocate(100);
+
+        assertThatThrownBy(() -> rangeReader.readRange(1_000, 100, target))
+                .isInstanceOf(StorageException.class)
+                .hasMessageContaining("ignored the Range header");
+    }
+
     @Test
     void testReadWithNegativeOffset() {
         ByteBuffer buff = ByteBuffer.allocate(1);

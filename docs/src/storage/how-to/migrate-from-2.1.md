@@ -22,3 +22,7 @@ The adapters of `io.tileverse.storage.adapters` that do not need a `RangeReader`
 Each deprecated class extends its replacement. The deprecated `SeekableByteChannelDataInput` does not extend the deprecated `ReadableByteChannelDataInput`: assign it to the type of `io.tileverse.io` instead. The classes in `io.tileverse.io` are not final, and can be extended.
 
 `RangeReaderReadableByteChannel` and `RangeReaderSeekableByteChannel` stay in `io.tileverse.storage.adapters`.
+
+## HTTP requests in flight
+
+A process sends at most 50 range requests at once to one HTTP server, and the other reads wait for their turn. 2.1 had no limit. An application reading more than 50 ranges at once from an HTTP/1.1 server can raise `io.tileverse.storage.http-client.max-concurrency`. For an HTTP/2 server, keep it below the number of streams allowed by the server. A waiting read fails with a `TransientStorageException` when the server sends no byte for 30 seconds. [System Properties](configure.md#system-properties) lists the settings.

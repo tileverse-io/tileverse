@@ -27,6 +27,7 @@ import io.tileverse.storage.batch.BatchSettings;
 import io.tileverse.storage.batch.CoalescingPolicy;
 import io.tileverse.storage.batch.FetchTargets;
 import io.tileverse.storage.batch.PlannedFetch;
+import io.tileverse.storage.http.RequestLimit.Permit;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
@@ -69,6 +70,9 @@ import lombok.extern.slf4j.Slf4j;
  * fetches travel as multi-range GETs, and each {@code multipart/byteranges} part is routed to its fetches by
  * {@code Content-Range}. The merge policy and the in-flight bound come from the {@link BatchSettings} of the Storage
  * the reader was opened from.
+ *
+ * <p><b>Requests in flight:</b> The readers of one server share a {@link RequestLimit} counting their range GETs. The
+ * {@code HEAD} sent by {@link #size()} does not count.
  */
 @Slf4j
 final class HttpRangeReader extends AbstractRangeReader implements RangeReader {
@@ -77,6 +81,7 @@ final class HttpRangeReader extends AbstractRangeReader implements RangeReader {
     private final HttpClient httpClient;
     private final HttpAuthentication authentication;
     private final BatchSettings batchSettings;
+    private final HttpOrigin origin;
 
     private record Metadata(OptionalLong contentLength, Optional<String> etag, Optional<String> lastModified) {}
 
@@ -109,7 +114,8 @@ final class HttpRangeReader extends AbstractRangeReader implements RangeReader {
     }
 
     /**
-     * Creates a new HttpRangeReader with a custom HTTP client, authentication and batch settings.
+     * Creates a new HttpRangeReader with a custom HTTP client, authentication and batch settings, under the limit
+     * shared by the process for the server of {@code uri}.
      *
      * @param uri The URI to read from
      * @param httpClient The HttpClient to use
@@ -121,15 +127,43 @@ final class HttpRangeReader extends AbstractRangeReader implements RangeReader {
             @NonNull HttpClient httpClient,
             HttpAuthentication authentication,
             BatchSettings batchSettings) {
+        this(
+                uri,
+                httpClient,
+                authentication,
+                batchSettings,
+                HttpOrigins.processWide().of(uri));
+    }
+
+    /**
+     * Creates a new HttpRangeReader with a custom HTTP client, authentication, batch settings and origin.
+     *
+     * @param uri The URI to read from
+     * @param httpClient The HttpClient to use
+     * @param authentication The authentication mechanism to use
+     * @param batchSettings the merge policy and in-flight bound for batched reads
+     * @param origin the server of {@code uri}, with the limit of requests in flight shared by its readers
+     */
+    HttpRangeReader(
+            @NonNull URI uri,
+            @NonNull HttpClient httpClient,
+            HttpAuthentication authentication,
+            BatchSettings batchSettings,
+            HttpOrigin origin) {
         this.uri = requireNonNull(uri);
         this.httpClient = requireNonNull(httpClient);
         this.authentication = requireNonNull(authentication);
         this.batchSettings = requireNonNull(batchSettings, "batchSettings cannot be null");
+        this.origin = requireNonNull(origin, "origin cannot be null");
         // Content length will be checked when size() is first called
     }
 
     BatchSettings batchSettings() {
         return batchSettings;
+    }
+
+    HttpOrigin origin() {
+        return origin;
     }
 
     @Override
@@ -311,11 +345,7 @@ final class HttpRangeReader extends AbstractRangeReader implements RangeReader {
         HttpRequest.Builder requestBuilder =
                 HttpRequest.newBuilder().GET().uri(uri).header("Range", rangeSpecs.toString());
         requestBuilder = authentication.authenticate(httpClient, requestBuilder);
-        try {
-            return httpClient.send(requestBuilder.build(), BodyHandlers.ofInputStream());
-        } catch (HttpConnectTimeoutException timeout) {
-            throw rethrow(timeout);
-        }
+        return sendWithPermit(requestBuilder.build());
     }
 
     /** Routes a group's response to its fetches and records what it answered. */
@@ -657,14 +687,8 @@ final class HttpRangeReader extends AbstractRangeReader implements RangeReader {
 
         final long start = System.nanoTime();
         HttpResponse<InputStream> firstResponse = sendRangeRequest(offset, length);
-        if (answersPastTheEndWithTheObject(firstResponse, offset)) {
-            ResponseBodies.closeQuietly(firstResponse);
-            return 0;
-        }
-        requireRangeAnswer(firstResponse, length);
+        RangeAnswer answer = readFirstAnswer(firstResponse, offset, length, sink);
         AnsweredVersion version = AnsweredVersion.of(firstResponse);
-        RangeAnswer answer = readAnswer(firstResponse, offset, length, sink, 0);
-        captureMetadataFrom(firstResponse);
         int totalRead = answer.bytesRead();
         // an answer leaving a remainder holds at least one byte: every pass moves the range forward
         while (answer.leavesARemainder()) {
@@ -680,6 +704,23 @@ final class HttpRangeReader extends AbstractRangeReader implements RangeReader {
         return totalRead;
     }
 
+    /** Reads the answer to the first GET of a range. A 200 past the end of the object holds no byte of the range. */
+    private RangeAnswer readFirstAnswer(HttpResponse<InputStream> response, long offset, int length, RangeSink sink)
+            throws IOException {
+        try {
+            if (answersPastTheEndWithTheObject(response, offset)) {
+                return RangeAnswer.NOTHING;
+            }
+            requireRangeAnswer(response, length);
+            RangeAnswer answer = readAnswer(response, offset, length, sink, 0);
+            captureMetadataFrom(response);
+            return answer;
+        } finally {
+            // a body left open would keep its permit until the process ends
+            ResponseBodies.closeQuietly(response);
+        }
+    }
+
     /**
      * Reads the rest of a range answered in part from the {@code version} of the object named by the first answer, as
      * decided by {@link AnsweredVersion}. The rest starts {@code offsetInRange} bytes into the range.
@@ -688,14 +729,19 @@ final class HttpRangeReader extends AbstractRangeReader implements RangeReader {
             long offset, int length, RangeSink sink, int offsetInRange, AnsweredVersion version)
             throws IOException, InterruptedException {
         HttpResponse<InputStream> response = sendRangeRequest(offset, length);
-        if (version.endsTheRead(response, offset, uri)) {
-            return RangeAnswer.NOTHING;
+        try {
+            if (version.endsTheRead(response, offset, uri)) {
+                return RangeAnswer.NOTHING;
+            }
+            requireRangeAnswer(response, length);
+            version.requireSameVersion(response, uri);
+            RangeAnswer answer = readAnswer(response, offset, length, sink, offsetInRange);
+            captureMetadataFrom(response);
+            return answer;
+        } finally {
+            // a body left open would keep its permit until the process ends
+            ResponseBodies.closeQuietly(response);
         }
-        requireRangeAnswer(response, length);
-        version.requireSameVersion(response, uri);
-        RangeAnswer answer = readAnswer(response, offset, length, sink, offsetInRange);
-        captureMetadataFrom(response);
-        return answer;
     }
 
     /**
@@ -804,9 +850,19 @@ final class HttpRangeReader extends AbstractRangeReader implements RangeReader {
             throws IOException, InterruptedException {
 
         final HttpRequest request = buildRangeRequest(offset, length);
+        return sendWithPermit(request);
+    }
 
+    /**
+     * Sends a range GET, waiting first while the server has as many of them in flight as its {@link RequestLimit}
+     * allows. Reading the body of the answer to its end, or closing it, makes room for the next GET.
+     *
+     * <p>The caller builds the request before the wait: digest authentication sends a HEAD of its own to build one.
+     */
+    private HttpResponse<InputStream> sendWithPermit(HttpRequest request) throws IOException, InterruptedException {
+        Permit permit = origin.limit().acquire();
         try {
-            return httpClient.send(request, BodyHandlers.ofInputStream());
+            return permit.send(httpClient, request);
         } catch (HttpConnectTimeoutException timeout) {
             throw rethrow(timeout);
         }
@@ -825,7 +881,6 @@ final class HttpRangeReader extends AbstractRangeReader implements RangeReader {
         }
         long declaredLength = contentLength.getAsLong();
         if (declaredLength > requestedLength) {
-            ResponseBodies.closeQuietly(response);
             throw new StorageException("Server returned more data than requested (" + requestedLength
                     + " bytes, Content-Length " + declaredLength + ") for URI: " + uri);
         }
@@ -836,7 +891,6 @@ final class HttpRangeReader extends AbstractRangeReader implements RangeReader {
         if (statusCode == 206) {
             return;
         }
-        ResponseBodies.closeQuietly(response);
         if (statusCode == 200) {
             throw new StorageException("Server ignored the Range header (HTTP 200) for URI: " + uri
                     + "; range requests are not supported by this server");

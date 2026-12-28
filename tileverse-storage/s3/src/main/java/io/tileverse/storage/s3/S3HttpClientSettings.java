@@ -6,6 +6,7 @@
 package io.tileverse.storage.s3;
 
 import com.sun.management.OperatingSystemMXBean;
+import io.tileverse.storage.spi.ProcessSettings;
 import java.lang.management.ManagementFactory;
 import java.time.Duration;
 import java.util.Objects;

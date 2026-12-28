@@ -57,6 +57,13 @@ import org.slf4j.LoggerFactory;
  *       would hand back a client with the wrong settings, or (in the cookie case) leak state across origins.
  * </ul>
  *
+ * <h2>Requests in flight</h2>
+ *
+ * <p>The streams of an HTTP/2 connection are limited by the server. A client fails a request above that number with
+ * "too many concurrent streams" instead of waiting for a free one. The {@link RequestLimit} of an origin limits the
+ * range GETs in flight for the whole process, regardless of their client. {@code HEAD} requests and the streams of
+ * {@code Storage.read} do not count for it.
+ *
  * <h2>JVM-wide knobs (not per-client)</h2>
  *
  * <p>The pool's idle behaviour is governed by JVM-wide system properties -- {@code jdk.httpclient.connectionPoolSize}

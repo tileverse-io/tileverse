@@ -60,6 +60,12 @@ A TLS handshake per request would slow reads down. The storages opened with the 
 
 The S3 storages opened from a URI or a `StorageConfig` share one AWS CRT HTTP client, with no Netty on the classpath. It keeps one connection pool per host, sized from the memory limit seen by the JVM: 50 to 500 connections. Native memory does not grow with the number of endpoints. [System Properties](../how-to/configure.md#system-properties) lists the settings.
 
+The HTTP readers of a process share one limit per server (scheme, host and port): 50 range requests in flight, whatever their `Storage` and their credentials. The limit also holds for an `HttpClient` passed to `HttpStorageProvider.open`. It exists for HTTP/2, where the requests to a server share one connection: the JDK client fails a request above the number of streams allowed by the server instead of waiting.
+
+*   A range request counts from just before it is sent until its body has been read to the end or closed. Single reads and batches count alike.
+*   `HEAD` requests and the streams of `Storage.read` do not count. The caller decides how long such a stream stays open, and a few forgotten ones would block the readers.
+*   The other reads wait in order of arrival. A waiting read fails when the server has sent no byte to any range request for 30 seconds. A busy server keeps sending bytes, and the reads wait for it.
+
 ## Runtime view
 
 ### Basic File Range Reading

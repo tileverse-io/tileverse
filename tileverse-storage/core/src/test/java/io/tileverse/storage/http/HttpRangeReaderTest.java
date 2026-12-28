@@ -16,26 +16,41 @@ import static com.github.tomakehurst.wiremock.client.WireMock.urlEqualTo;
 import static com.github.tomakehurst.wiremock.core.WireMockConfiguration.wireMockConfig;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 
 import com.github.tomakehurst.wiremock.client.ResponseDefinitionBuilder;
+import com.github.tomakehurst.wiremock.extension.ResponseDefinitionTransformerV2;
+import com.github.tomakehurst.wiremock.http.Fault;
+import com.github.tomakehurst.wiremock.http.ResponseDefinition;
 import com.github.tomakehurst.wiremock.junit5.WireMockExtension;
+import com.github.tomakehurst.wiremock.stubbing.ServeEvent;
 import io.tileverse.storage.RangeReader;
 import io.tileverse.storage.RangeReaderTestSupport;
 import io.tileverse.storage.StorageException;
 import io.tileverse.storage.TransientStorageException;
+import io.tileverse.storage.batch.BatchSettings;
+import io.tileverse.storage.http.RequestLimit.Permit;
 import java.io.IOException;
 import java.net.URI;
+import java.net.http.HttpClient;
 import java.nio.ByteBuffer;
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.OptionalLong;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 import lombok.extern.slf4j.Slf4j;
 import org.junit.jupiter.api.BeforeEach;
@@ -54,11 +69,13 @@ class HttpRangeReaderTest {
     private static final String LAST_MODIFIED = "Tue, 29 Sep 2026 10:00:00 GMT";
     private static final String LATER_LAST_MODIFIED = "Tue, 29 Sep 2026 11:00:00 GMT";
 
+    private final AnswersInProgress answersInProgress = new AnswersInProgress();
+
     // Loopback only: a wildcard socket may share its port with an IPv4 listener of another process, and that
     // listener then receives the requests.
     @RegisterExtension
     WireMockExtension wm = WireMockExtension.newInstance()
-            .options(wireMockConfig().dynamicPort().bindAddress("127.0.0.1"))
+            .options(wireMockConfig().dynamicPort().bindAddress("127.0.0.1").extensions(answersInProgress))
             .build();
 
     private URI testUri;
@@ -976,5 +993,232 @@ class HttpRangeReaderTest {
 
         // Verify the HEAD request actually had the query string on the wire.
         wm.verify(headRequestedFor(urlEqualTo(pathWithoutQuery + "?signature=abc123&expires=42")));
+    }
+
+    @Test
+    void readersAndClientsShareTheLimit() throws Exception {
+        wm.stubFor(get(urlEqualTo(TEST_PATH))
+                .withHeader("Range", equalTo("bytes=0-99"))
+                .willReturn(rangeAnswer(0, 100).withTransformers(AnswersInProgress.NAME)));
+        HttpOrigin origin = originWithLimit(2);
+        List<HttpRangeReader> readers = List.of(readerOf(testUri, origin), readerOf(testUri, origin));
+
+        List<Integer> bytesRead = readAtOnce(readers, 12);
+
+        assertThat(bytesRead).hasSize(12).containsOnly(100);
+        assertThat(answersInProgress.peak()).isEqualTo(2);
+        assertThat(origin.limit().available()).isEqualTo(2);
+    }
+
+    /** Reads the range {@code 0-99} {@code times} times at once, taking turns among {@code readers}. */
+    private static List<Integer> readAtOnce(List<HttpRangeReader> readers, int times) throws Exception {
+        List<Callable<Integer>> reads = new ArrayList<>();
+        for (int i = 0; i < times; i++) {
+            HttpRangeReader reader = readers.get(i % readers.size());
+            reads.add(() -> reader.readRange(0, 100, ByteBuffer.allocate(100)));
+        }
+        ExecutorService threads = Executors.newFixedThreadPool(times);
+        try {
+            List<Integer> bytesRead = new ArrayList<>();
+            for (Future<Integer> read : threads.invokeAll(reads)) {
+                bytesRead.add(read.get());
+            }
+            return bytesRead;
+        } finally {
+            threads.shutdownNow();
+        }
+    }
+
+    /** Each row names an answer failing a read of the range {@code 0-99}. */
+    static Stream<Arguments> answersFailingTheRead() {
+        return Stream.of(
+                Arguments.argumentSet("404", aResponse().withStatus(404)),
+                Arguments.argumentSet("500", aResponse().withStatus(500).withBody("Internal Server Error")),
+                Arguments.argumentSet("200 with the whole object", wholeObjectAnswerWithItsLength(TEST_DATA)),
+                Arguments.argumentSet("another Content-Range", rangeAnswer(50, 100)),
+                Arguments.argumentSet(
+                        "a longer Content-Length", rangeAnswer(0, 150).withHeader("Content-Length", "150")),
+                Arguments.argumentSet("a longer body", rangeAnswer(0, 150)),
+                Arguments.argumentSet("a broken connection", aResponse().withFault(Fault.RANDOM_DATA_THEN_CLOSE)));
+    }
+
+    @ParameterizedTest
+    @MethodSource("answersFailingTheRead")
+    void failuresGiveThePermitBack(ResponseDefinitionBuilder answer) {
+        wm.stubFor(get(urlEqualTo(TEST_PATH))
+                .withHeader("Range", equalTo("bytes=0-99"))
+                .willReturn(answer));
+        HttpOrigin origin = originWithLimit(1);
+        HttpRangeReader reader = readerOf(testUri, origin);
+        ByteBuffer target = ByteBuffer.allocate(100);
+
+        assertThatThrownBy(() -> reader.readRange(0, 100, target)).isInstanceOf(StorageException.class);
+
+        wm.verify(getRequestedFor(urlEqualTo(TEST_PATH)));
+        assertThat(origin.limit().available()).isEqualTo(1);
+    }
+
+    /** Each row names an answer to a range starting at the end of an object of 10000 bytes. */
+    static Stream<Arguments> answersPastTheEnd() {
+        byte[] object = Arrays.copyOfRange(TEST_DATA, 0, 10_000);
+        return Stream.of(
+                Arguments.argumentSet("416", aResponse().withStatus(416)),
+                Arguments.argumentSet("200 with the whole object", wholeObjectAnswerWithItsLength(object)));
+    }
+
+    @ParameterizedTest
+    @MethodSource("answersPastTheEnd")
+    void endOfObjectGivesThePermitBack(ResponseDefinitionBuilder answer) {
+        wm.stubFor(get(urlEqualTo(TEST_PATH))
+                .withHeader("Range", equalTo("bytes=10000-10099"))
+                .willReturn(answer));
+        HttpOrigin origin = originWithLimit(1);
+        HttpRangeReader reader = readerOf(testUri, origin);
+        ByteBuffer target = ByteBuffer.allocate(100);
+
+        int read = reader.readRange(10_000, 100, target);
+
+        assertThat(read).isZero();
+        assertThat(origin.limit().available()).isEqualTo(1);
+    }
+
+    @Test
+    void missingServerGivesThePermitBack() {
+        HttpOrigin origin = originWithLimit(1);
+        HttpRangeReader reader = readerOf(URI.create("http://127.0.0.1:1/no-server"), origin);
+        ByteBuffer target = ByteBuffer.allocate(100);
+
+        assertThatThrownBy(() -> reader.readRange(0, 100, target)).isInstanceOf(TransientStorageException.class);
+
+        assertThat(origin.limit().available()).isEqualTo(1);
+    }
+
+    @Test
+    void headNeedsNoPermit() throws InterruptedException {
+        HttpOrigin origin = originWithLimit(1);
+        HttpRangeReader reader = readerOf(testUri, origin);
+        origin.limit().acquire();
+
+        assertThat(reader.size()).hasValue(TEST_DATA.length);
+    }
+
+    @Test
+    void partialAnswerFreesItsPermitFirst() {
+        stubRangeThenRest(rangeAnswer(1000, 50), rangeAnswer(1050, 50));
+        HttpOrigin origin = originWithLimit(1);
+        HttpRangeReader reader = readerOf(testUri, origin);
+        ByteBuffer target = ByteBuffer.allocate(100);
+
+        int read = reader.readRange(1000, 100, target);
+
+        assertThat(read).isEqualTo(100);
+        assertThat(origin.limit().available()).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @MethodSource("answersToTheRestPastTheEnd")
+    void endBeforeTheRestGivesThePermitBack(ResponseDefinitionBuilder rest) {
+        stubRangeThenRest(rangeAnswerOfAnUnknownSize(1000, 50), rest);
+        HttpOrigin origin = originWithLimit(1);
+        HttpRangeReader reader = readerOf(testUri, origin);
+        ByteBuffer target = ByteBuffer.allocate(100);
+
+        int read = reader.readRange(1000, 100, target);
+
+        assertThat(read).isEqualTo(50);
+        assertThat(origin.limit().available()).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @MethodSource("restAnswersFromAnotherVersion")
+    void otherVersionGivesThePermitBack(ResponseDefinitionBuilder first, ResponseDefinitionBuilder rest) {
+        stubRangeThenRest(first, rest);
+        HttpOrigin origin = originWithLimit(1);
+        HttpRangeReader reader = readerOf(testUri, origin);
+        ByteBuffer target = ByteBuffer.allocate(100);
+
+        assertThatThrownBy(() -> reader.readRange(1000, 100, target)).isInstanceOf(TransientStorageException.class);
+
+        assertThat(origin.limit().available()).isEqualTo(1);
+    }
+
+    @Test
+    void interruptWhileWaitingFailsTheRead() throws Exception {
+        HttpOrigin origin = originWithLimit(1);
+        HttpRangeReader reader = readerOf(testUri, origin);
+        Permit held = origin.limit().acquire();
+        AtomicBoolean interruptStatus = new AtomicBoolean();
+        FutureTask<Throwable> read = new FutureTask<>(() -> {
+            Throwable failure = catchThrowable(() -> reader.readRange(0, 100, ByteBuffer.allocate(100)));
+            interruptStatus.set(Thread.currentThread().isInterrupted());
+            return failure;
+        });
+        Thread thread = new Thread(read, "interrupted-read");
+        thread.start();
+        await().until(() -> origin.limit().waiting() == 1);
+
+        thread.interrupt();
+
+        assertThat(read.get(10, TimeUnit.SECONDS))
+                .isInstanceOf(TransientStorageException.class)
+                .hasCauseInstanceOf(InterruptedException.class);
+        assertThat(interruptStatus).isTrue();
+        held.release();
+        assertThat(origin.limit().available()).isEqualTo(1);
+    }
+
+    /** The server of a test, with a limit of its own. A read left waiting for a permit fails after 5 seconds. */
+    private static HttpOrigin originWithLimit(int maxConcurrency) {
+        HttpClientSettings settings = new HttpClientSettings(maxConcurrency, Duration.ofSeconds(5));
+        return new HttpOrigin("http://localhost", settings);
+    }
+
+    /** A reader with an HTTP client of its own, under the limit of {@code origin}. */
+    private static HttpRangeReader readerOf(URI uri, HttpOrigin origin) {
+        HttpClient client = HttpClient.newHttpClient();
+        return new HttpRangeReader(uri, client, HttpAuthentication.NONE, BatchSettings.httpDefaults(), origin);
+    }
+
+    /** Holds the answers of the stubs naming it for 50 ms, and tells how many it held at once at most. */
+    private static final class AnswersInProgress implements ResponseDefinitionTransformerV2 {
+        static final String NAME = "answers-in-progress";
+
+        private final AtomicInteger inProgress = new AtomicInteger();
+        private final AtomicInteger peak = new AtomicInteger();
+
+        int peak() {
+            return peak.get();
+        }
+
+        @Override
+        public String getName() {
+            return NAME;
+        }
+
+        @Override
+        public boolean applyGlobally() {
+            return false;
+        }
+
+        @Override
+        public ResponseDefinition transform(ServeEvent serveEvent) {
+            peak.accumulateAndGet(inProgress.incrementAndGet(), Math::max);
+            try {
+                hold();
+            } finally {
+                inProgress.decrementAndGet();
+            }
+            return serveEvent.getResponseDefinition();
+        }
+
+        @SuppressWarnings("java:S2925") // the pause is the behavior of the stand-in server; no assertion waits on it
+        private static void hold() {
+            try {
+                Thread.sleep(50);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("interrupted while holding a response", e);
+            }
+        }
     }
 }

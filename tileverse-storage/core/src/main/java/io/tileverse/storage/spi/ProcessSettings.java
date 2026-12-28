@@ -3,7 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
-package io.tileverse.storage.s3;
+package io.tileverse.storage.spi;
 
 import java.time.DateTimeException;
 import java.time.Duration;
@@ -29,28 +29,41 @@ import org.jspecify.annotations.Nullable;
  * <p>A blank value counts as unset. Any other value unfit for its setting fails the read, naming its source.
  */
 @NullMarked
-final class ProcessSettings {
+public final class ProcessSettings {
 
     private final UnaryOperator<@Nullable String> systemProperties;
     private final UnaryOperator<@Nullable String> environment;
 
-    ProcessSettings(UnaryOperator<@Nullable String> systemProperties, UnaryOperator<@Nullable String> environment) {
+    /**
+     * Creates settings read from the given sources instead of the running process, as tests do.
+     *
+     * @param systemProperties returns the value of a system property, or null when it is not set
+     * @param environment returns the value of an environment variable, or null when it is not set
+     */
+    public ProcessSettings(
+            UnaryOperator<@Nullable String> systemProperties, UnaryOperator<@Nullable String> environment) {
         this.systemProperties = Objects.requireNonNull(systemProperties, "systemProperties");
         this.environment = Objects.requireNonNull(environment, "environment");
     }
 
-    static ProcessSettings ofProcess() {
+    /** Returns the settings of the running process, read from its system properties and its environment. */
+    public static ProcessSettings ofProcess() {
         return new ProcessSettings(System::getProperty, System::getenv);
     }
 
-    static String environmentVariableOf(String property) {
+    /** Returns the name of the environment variable read for {@code property}. */
+    public static String environmentVariableOf(String property) {
         String underscored = property.replace('.', '_');
         String undashed = underscored.replace("-", "");
         return undashed.toUpperCase(Locale.ROOT);
     }
 
-    /** @throws IllegalArgumentException if the value set is no positive integer */
-    int positiveInt(String property, int defaultValue) {
+    /**
+     * Reads an integer above zero, or returns {@code defaultValue} when the setting has no value.
+     *
+     * @throws IllegalArgumentException if the value set is no positive integer
+     */
+    public int positiveInt(String property, int defaultValue) {
         Optional<SetValue> set = find(property);
         if (set.isEmpty()) {
             return defaultValue;
@@ -60,11 +73,12 @@ final class ProcessSettings {
 
     /**
      * Reads a duration written as ISO-8601 ({@code PT30S}) or as a number and a unit ({@code 30s}): {@code ns},
-     * {@code us}, {@code ms}, {@code s}, {@code m}, {@code h} or {@code d}, milliseconds without a unit.
+     * {@code us}, {@code ms}, {@code s}, {@code m}, {@code h} or {@code d}, milliseconds without a unit. Returns
+     * {@code defaultValue} when the setting has no value.
      *
      * @throws IllegalArgumentException if the value set is no positive duration
      */
-    Duration positiveDuration(String property, Duration defaultValue) {
+    public Duration positiveDuration(String property, Duration defaultValue) {
         Optional<SetValue> set = find(property);
         if (set.isEmpty()) {
             return defaultValue;

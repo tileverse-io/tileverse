@@ -16,12 +16,15 @@ import static io.tileverse.storage.http.HttpStorageProvider.HTTP_TRUST_ALL_SSL_C
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.tileverse.storage.Storage;
 import io.tileverse.storage.StorageConfig;
 import io.tileverse.storage.batch.BatchProviderHelper;
 import io.tileverse.storage.batch.BatchSettings;
+import io.tileverse.storage.spi.ProcessSettings;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.time.Duration;
+import java.util.Map;
 import java.util.Properties;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -89,6 +92,51 @@ class HttpStorageProviderTest {
                 .hasMessageContaining("maxFetchBytes");
 
         assertThat(clientCache.entryCount()).isZero();
+    }
+
+    @Test
+    void malformedLimitFailsTheOpen() {
+        Map<String, String> systemProperties = Map.of(HttpClientSettings.MAX_CONCURRENCY, "many");
+        ProcessSettings process = new ProcessSettings(systemProperties::get, variable -> null);
+        HttpOrigins origins = new HttpOrigins(() -> HttpClientSettings.resolve(process));
+        HttpClientCache clientCache = new HttpClientCache();
+        HttpStorageProvider leasingProvider = new HttpStorageProvider(clientCache, origins);
+        StorageConfig config = createConfig(new Properties());
+
+        assertThatThrownBy(() -> leasingProvider.createStorage(config))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(HttpClientSettings.MAX_CONCURRENCY);
+
+        assertThat(clientCache.entryCount()).isZero();
+    }
+
+    @Test
+    void storagesShareTheirOrigin() {
+        HttpOrigins origins = new HttpOrigins(HttpClientSettings::ofProcess);
+        HttpStorageProvider limitedProvider = new HttpStorageProvider(new HttpClientCache(), origins);
+        Properties otherClient = new Properties();
+        otherClient.setProperty(HTTP_CONNECTION_TIMEOUT_MILLIS.key(), "10000");
+
+        Storage one = limitedProvider.createStorage(createConfig(new Properties()));
+        Storage other = limitedProvider.createStorage(createConfig(otherClient));
+
+        HttpOrigin origin = origins.of(TEST_URI);
+        assertThat(originOfAReaderOf(one)).isSameAs(origin);
+        assertThat(originOfAReaderOf(other)).isSameAs(origin);
+    }
+
+    @Test
+    void borrowedClientsShareTheOrigin() {
+        Storage storage = HttpStorageProvider.open(TEST_URI, HttpClient.newHttpClient());
+
+        HttpOrigin origin = HttpOrigins.processWide().of(TEST_URI);
+        assertThat(originOfAReaderOf(storage)).isSameAs(origin);
+    }
+
+    private static HttpOrigin originOfAReaderOf(Storage storage) {
+        try (HttpRangeReader reader = (HttpRangeReader) storage.openRangeReader("data.bin")) {
+            return reader.origin();
+        }
     }
 
     @Test

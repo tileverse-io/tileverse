@@ -87,17 +87,23 @@ class HttpRangeReaderBodyDrainTest {
         return "bytes 0-" + (content.length - 1) + "/1000";
     }
 
-    @SuppressWarnings("unchecked")
     private HttpRangeReader readerServing(byte[] content, Map<String, List<String>> headers)
             throws IOException, InterruptedException {
+        HttpResponse<InputStream> response = answerWith(content, headers);
+        when(httpClient.<InputStream>send(any(HttpRequest.class), any(BodyHandler.class)))
+                .thenReturn(response);
+        return new HttpRangeReader(SOURCE, httpClient, HttpAuthentication.NONE);
+    }
+
+    /** A 206 with {@code content} as the body, kept in {@link #body}. */
+    @SuppressWarnings("unchecked")
+    private HttpResponse<InputStream> answerWith(byte[] content, Map<String, List<String>> headers) {
         body = new EndTrackingInputStream(content);
         HttpResponse<InputStream> response = mock(HttpResponse.class);
         when(response.statusCode()).thenReturn(206);
         when(response.headers()).thenReturn(HttpHeaders.of(headers, (name, value) -> true));
         when(response.body()).thenReturn(body);
-        when(httpClient.<InputStream>send(any(HttpRequest.class), any(BodyHandler.class)))
-                .thenReturn(response);
-        return new HttpRangeReader(SOURCE, httpClient, HttpAuthentication.NONE);
+        return response;
     }
 
     @Test
@@ -131,6 +137,36 @@ class HttpRangeReaderBodyDrainTest {
                 .isInstanceOf(StorageException.class)
                 .hasMessageContaining("more data than requested");
         assertThat(body.closed()).as("body closed").isTrue();
+    }
+
+    // the JDK client fails such an answer itself; a client passed by the caller may return it
+    @Test
+    void malformedLengthClosesTheBody() throws IOException, InterruptedException {
+        Map<String, List<String>> headers = Map.of(
+                "Content-Range", List.of("bytes 0-9/1000"),
+                "Content-Length", List.of("ten"));
+        HttpRangeReader reader = readerServing(bytes(10), headers);
+        ByteBuffer target = ByteBuffer.allocate(10);
+
+        assertThatThrownBy(() -> reader.readRange(0, 10, target)).isInstanceOf(NumberFormatException.class);
+        assertThat(body.closed()).as("body closed").isTrue();
+    }
+
+    @Test
+    void malformedRestLengthClosesBody() throws IOException, InterruptedException {
+        HttpResponse<InputStream> first = answerWith(bytes(4), Map.of("Content-Range", List.of("bytes 0-3/1000")));
+        Map<String, List<String>> headers = Map.of(
+                "Content-Range", List.of("bytes 4-9/1000"),
+                "Content-Length", List.of("six"));
+        HttpResponse<InputStream> rest = answerWith(bytes(6), headers);
+        when(httpClient.<InputStream>send(any(HttpRequest.class), any(BodyHandler.class)))
+                .thenReturn(first)
+                .thenReturn(rest);
+        HttpRangeReader reader = new HttpRangeReader(SOURCE, httpClient, HttpAuthentication.NONE);
+        ByteBuffer target = ByteBuffer.allocate(10);
+
+        assertThatThrownBy(() -> reader.readRange(0, 10, target)).isInstanceOf(NumberFormatException.class);
+        assertThat(body.closed()).as("body of the rest closed").isTrue();
     }
 
     @Test

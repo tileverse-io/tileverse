@@ -300,6 +300,7 @@ public class HttpStorageProvider extends AbstractStorageProvider {
             HTTP_AUTH_API_KEY_VALUE_PREFIX);
 
     private final HttpClientCache clientCache;
+    private final HttpOrigins origins;
 
     /**
      * Creates a new HttpRangeReaderProvider with support for caching parameters
@@ -312,8 +313,14 @@ public class HttpStorageProvider extends AbstractStorageProvider {
 
     /** Creates a provider leasing its clients from {@code clientCache}; tests inspect the cache after an open. */
     HttpStorageProvider(HttpClientCache clientCache) {
+        this(clientCache, HttpOrigins.processWide());
+    }
+
+    /** Creates a provider that also takes the limits of its servers from {@code origins}, for tests. */
+    HttpStorageProvider(HttpClientCache clientCache, HttpOrigins origins) {
         super(true);
         this.clientCache = Objects.requireNonNull(clientCache, "clientCache");
+        this.origins = Objects.requireNonNull(origins, "origins");
     }
 
     @Override
@@ -378,9 +385,10 @@ public class HttpStorageProvider extends AbstractStorageProvider {
         URI uri = config.baseUri();
         BatchSettings batchSettings = BatchProviderHelper.httpSettings(config);
         HttpAuthentication authentication = buildAuthentication(config);
+        HttpOrigin origin = origins.of(uri);
         // acquired after resolving the settings: an invalid one must fail the open before a client is leased
         HttpClientCache.Lease lease = clientCache.acquire(cacheKeyFor(config));
-        return new HttpStorage(uri, new LeasedHttpHandle(lease), authentication, batchSettings);
+        return new HttpStorage(uri, new LeasedHttpHandle(lease), authentication, batchSettings, origin);
     }
 
     private static HttpClientCache.Key cacheKeyFor(StorageConfig config) {

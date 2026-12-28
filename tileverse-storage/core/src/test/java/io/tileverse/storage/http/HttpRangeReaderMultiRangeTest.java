@@ -32,6 +32,7 @@ import io.tileverse.storage.BatchReadResult;
 import io.tileverse.storage.RangeReader;
 import io.tileverse.storage.RangeReaderTestSupport;
 import io.tileverse.storage.RangeRequest;
+import io.tileverse.storage.StorageException;
 import io.tileverse.storage.TransientStorageException;
 import io.tileverse.storage.batch.BatchSettings;
 import io.tileverse.storage.batch.CoalescingPolicy;
@@ -41,6 +42,7 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -996,6 +998,80 @@ class HttpRangeReaderMultiRangeTest {
         wm.stubFor(get(urlEqualTo(TEST_PATH))
                 .withHeader("Range", equalTo("bytes=" + offset + "-" + last))
                 .willReturn(aResponse().withStatus(416).withHeader("Content-Range", "bytes */" + FILE_SIZE)));
+    }
+
+    /**
+     * Each row names an answer to the GET of the ranges {@code 0-99} and {@code 600000-600199} leaving at least one of
+     * them to a GET of its own.
+     */
+    static Stream<Arguments> answersLeavingRangesOut() throws IOException {
+        return Stream.of(
+                Arguments.argumentSet("200", aResponse().withStatus(200).withBody(slice(0, 1000))),
+                Arguments.argumentSet(
+                        "416", aResponse().withStatus(416).withHeader("Content-Range", "bytes */" + FILE_SIZE)),
+                Arguments.argumentSet(
+                        "a single range",
+                        aResponse()
+                                .withStatus(206)
+                                .withHeader("Content-Range", "bytes 0-99/" + FILE_SIZE)
+                                .withBody(slice(0, 100))),
+                Arguments.argumentSet("one part of two", multipartResponse(multipartBody(new long[][] {{0, 100}}))));
+    }
+
+    @ParameterizedTest
+    @MethodSource("answersLeavingRangesOut")
+    void batchFreesItsPermitFirst(ResponseDefinitionBuilder answer) {
+        stubSingleRangeGets();
+        stubTheTwoRanges(answer);
+        HttpOrigin origin = originWithOnePermit();
+        List<RangeRequest> requests = batchOf(new long[][] {{0, 100}, {600_000, 200}});
+
+        try (HttpRangeReader limited = readerUnder(origin)) {
+            assertContents(requests, counts(limited.readRanges(requests)));
+        }
+
+        assertThat(origin.limit().available()).isEqualTo(1);
+    }
+
+    /** Each row names an answer to the GET of the ranges {@code 0-99} and {@code 600000-600199} failing the batch. */
+    static Stream<Arguments> answersFailingTheBatch() throws IOException {
+        byte[] truncated = Arrays.copyOf(multipartBody(new long[][] {{0, 100}, {600_000, 200}}), 150);
+        byte[] withoutContentRange = ("--" + BOUNDARY + "\r\n\r\n").getBytes(StandardCharsets.ISO_8859_1);
+        return Stream.of(
+                Arguments.argumentSet("500", aResponse().withStatus(500)),
+                Arguments.argumentSet("a truncated body", multipartResponse(truncated)),
+                Arguments.argumentSet("a part without Content-Range", multipartResponse(withoutContentRange)));
+    }
+
+    @ParameterizedTest
+    @MethodSource("answersFailingTheBatch")
+    void failedBatchGivesThePermitBack(ResponseDefinitionBuilder answer) {
+        stubTheTwoRanges(answer);
+        HttpOrigin origin = originWithOnePermit();
+        List<RangeRequest> requests = batchOf(new long[][] {{0, 100}, {600_000, 200}});
+
+        try (HttpRangeReader limited = readerUnder(origin)) {
+            assertThatThrownBy(() -> limited.readRanges(requests)).isInstanceOf(StorageException.class);
+        }
+
+        assertThat(origin.limit().available()).isEqualTo(1);
+    }
+
+    private void stubTheTwoRanges(ResponseDefinitionBuilder answer) {
+        wm.stubFor(get(urlEqualTo(TEST_PATH))
+                .withHeader("Range", equalTo("bytes=0-99,600000-600199"))
+                .willReturn(answer));
+    }
+
+    /** The server of a test, with one request in flight. A read left waiting for the permit fails after 5 seconds. */
+    private static HttpOrigin originWithOnePermit() {
+        return new HttpOrigin("http://localhost", new HttpClientSettings(1, Duration.ofSeconds(5)));
+    }
+
+    private HttpRangeReader readerUnder(HttpOrigin origin) {
+        URI uri = URI.create("http://localhost:" + wm.getPort() + TEST_PATH);
+        HttpClient client = HttpClient.newHttpClient();
+        return new HttpRangeReader(uri, client, HttpAuthentication.NONE, BatchSettings.httpDefaults(), origin);
     }
 
     /**

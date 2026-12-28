@@ -66,6 +66,7 @@ final class HttpStorage implements Storage {
     private final HttpClientHandle clientHandle;
     private final HttpAuthentication authentication;
     private final BatchSettings batchSettings;
+    private final HttpOrigin origin;
     private final StorageCapabilities capabilities;
     private final AtomicBoolean closed = new AtomicBoolean(false);
 
@@ -73,20 +74,43 @@ final class HttpStorage implements Storage {
      * Construct an {@code HttpStorage} that uses the {@link HttpClient} of {@code clientHandle} and applies
      * {@code authentication} to every request issued by {@link #stat}, {@link #read(String, ReadOptions)}, and the
      * {@link HttpRangeReader} returned by {@link #openRangeReader}, which batches under {@code batchSettings}.
-     * {@link #close()} closes the handle (which either releases a cache lease or is a no-op for borrowed clients).
+     * {@link #close()} closes the handle (which either releases a cache lease or is a no-op for borrowed clients). The
+     * readers share the limit of the process for the server of {@code baseUri}.
      */
     HttpStorage(
             URI baseUri,
             HttpClientHandle clientHandle,
             HttpAuthentication authentication,
             BatchSettings batchSettings) {
+        this(baseUri, clientHandle, authentication, batchSettings, processWideOriginOf(baseUri));
+    }
+
+    private static HttpOrigin processWideOriginOf(URI baseUri) {
+        return HttpOrigins.processWide().of(requireBaseUri(baseUri));
+    }
+
+    private static URI requireBaseUri(URI baseUri) {
         if (baseUri == null) {
             throw new IllegalArgumentException("baseUri required");
         }
-        this.baseUri = baseUri;
+        return baseUri;
+    }
+
+    /**
+     * Construct an {@code HttpStorage} with readers sharing the limit of {@code origin}, the server of {@code baseUri},
+     * instead of the limit of the process.
+     */
+    HttpStorage(
+            URI baseUri,
+            HttpClientHandle clientHandle,
+            HttpAuthentication authentication,
+            BatchSettings batchSettings,
+            HttpOrigin origin) {
+        this.baseUri = requireBaseUri(baseUri);
         this.clientHandle = clientHandle;
         this.authentication = authentication == null ? HttpAuthentication.NONE : authentication;
         this.batchSettings = Objects.requireNonNull(batchSettings, "batchSettings cannot be null");
+        this.origin = Objects.requireNonNull(origin, "origin cannot be null");
         this.capabilities = StorageCapabilities.builder()
                 .rangeReads(true)
                 .streamingReads(true)
@@ -148,7 +172,7 @@ final class HttpStorage implements Storage {
     @Override
     public RangeReader openRangeReader(String key) {
         requireOpen();
-        return new HttpRangeReader(resolve(key), client(), authentication, batchSettings);
+        return new HttpRangeReader(resolve(key), client(), authentication, batchSettings, origin);
     }
 
     @Override

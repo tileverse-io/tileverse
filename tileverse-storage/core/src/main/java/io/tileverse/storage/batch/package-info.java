@@ -12,6 +12,8 @@
  * {@link io.tileverse.storage.batch.BatchExecutors shared executor}. Backends reuse the planner with their own
  * execution strategies (parallel object-store fetches, HTTP multipart). {@link io.tileverse.storage.batch.FetchTargets}
  * lands the bytes of a fetch joining several requests straight in their targets.
+ * {@link io.tileverse.storage.batch.BatchCounts} collects the bytes read per request, and settles a request read in
+ * pieces when its batch ends.
  *
  * <p>Each Storage of the object-store and HTTP providers resolves its own
  * {@link io.tileverse.storage.batch.BatchSettings} from the {@code storage.batch.*} parameters of

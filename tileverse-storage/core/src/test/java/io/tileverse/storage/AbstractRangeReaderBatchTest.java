@@ -50,6 +50,7 @@ class AbstractRangeReaderBatchTest {
         final AtomicInteger maxActive = new AtomicInteger();
         CoalescingPolicy policy = CoalescingPolicy.NONE;
         int maxConcurrent = 1;
+        int minPiece = 1_000;
 
         RecordingRangeReader() {
             for (int i = 0; i < data.length; i++) {
@@ -82,6 +83,11 @@ class AbstractRangeReaderBatchTest {
         @Override
         protected int maxConcurrentFetches() {
             return maxConcurrent;
+        }
+
+        @Override
+        protected int minPieceBytes() {
+            return minPiece;
         }
 
         @Override
@@ -220,6 +226,47 @@ class AbstractRangeReaderBatchTest {
         assertThat(reader.maxActive.get()).isLessThanOrEqualTo(4);
         assertThat(reader.backendReads).hasSize(10);
         assertMatchesSingleReads(requests, counts);
+    }
+
+    @Test
+    void largeRequestFillsTheSlots() {
+        reader.policy = new CoalescingPolicy(0, 4096);
+        reader.maxConcurrent = 3;
+        List<RangeRequest> requests = batchOf(new long[][] {{100, 30_000}});
+
+        BatchReadResult result = reader.readRanges(requests);
+
+        assertThat(reader.backendReads)
+                .containsExactlyInAnyOrder(
+                        ByteRange.of(100, 10_000), ByteRange.of(10_100, 10_000), ByteRange.of(20_100, 10_000));
+        assertThat(result.fetches()).isEqualTo(3);
+        assertMatchesSingleReads(requests, counts(result));
+    }
+
+    @Test
+    void oneSlotReadsALargeRequestWhole() {
+        reader.policy = new CoalescingPolicy(0, 4096);
+        List<RangeRequest> requests = batchOf(new long[][] {{100, 30_000}});
+
+        BatchReadResult result = reader.readRanges(requests);
+
+        assertThat(reader.backendReads).containsExactly(ByteRange.of(100, 30_000));
+        assertMatchesSingleReads(requests, counts(result));
+    }
+
+    // the last two pieces start past the end of the object, and the backend refuses them
+    @Test
+    void splitRequestStopsAtEof() {
+        reader.policy = new CoalescingPolicy(0, 4096);
+        reader.maxConcurrent = 4;
+        List<RangeRequest> requests = batchOf(new long[][] {{SOURCE_SIZE - 15_000, 40_000}});
+
+        BatchReadResult result = reader.readRanges(requests);
+
+        assertThat(counts(result)).containsExactly(15_000);
+        assertThat(result.fetches()).isEqualTo(4);
+        assertThat(result.bytesTransferred()).isEqualTo(15_000);
+        assertMatchesSingleReads(requests, counts(result));
     }
 
     @Test

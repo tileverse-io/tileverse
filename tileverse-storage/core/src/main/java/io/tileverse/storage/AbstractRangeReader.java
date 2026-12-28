@@ -9,12 +9,13 @@ import io.tileverse.io.ByteBufferPool;
 import io.tileverse.io.ByteBufferPool.PooledByteBuffer;
 import io.tileverse.io.ByteRange;
 import io.tileverse.storage.batch.BatchExecutors;
+import io.tileverse.storage.batch.BatchPlan;
 import io.tileverse.storage.batch.BatchPlanner;
 import io.tileverse.storage.batch.BatchRunner;
+import io.tileverse.storage.batch.BatchSettings;
 import io.tileverse.storage.batch.CoalescingPolicy;
 import io.tileverse.storage.batch.FetchReader;
 import io.tileverse.storage.batch.FetchTargets;
-import io.tileverse.storage.batch.PlannedFetch;
 import java.nio.ByteBuffer;
 import java.nio.ReadOnlyBufferException;
 import java.util.List;
@@ -32,9 +33,9 @@ import lombok.extern.slf4j.Slf4j;
  * {@code readRangeNoFlip} method.
  *
  * <p>Batched reads ({@link #readRanges(List)}) run through the same {@code readRange} template, and through
- * {@link #readJoinedFetch} for a fetch joining several requests: subclasses tune them with {@link #coalescingPolicy()}
- * and {@link #maxConcurrentFetches()}, and write joined fetches straight into their targets by overriding
- * {@code readJoinedFetch}, instead of reimplementing the batch loop.
+ * {@link #readJoinedFetch} for a fetch joining several requests: subclasses tune them with {@link #coalescingPolicy()},
+ * {@link #maxConcurrentFetches()} and {@link #minPieceBytes()}, and write joined fetches straight into their targets by
+ * overriding {@code readJoinedFetch}, instead of reimplementing the batch loop.
  */
 @Slf4j
 public abstract class AbstractRangeReader implements RangeReader {
@@ -140,16 +141,21 @@ public abstract class AbstractRangeReader implements RangeReader {
      * Reads a batch by planning fetches with {@link #coalescingPolicy()} and running them with up to
      * {@link #maxConcurrentFetches()} concurrent fetches on the shared batch executor.
      *
-     * <p>A fetch of one request goes through {@link #readRange(long, int, ByteBuffer)}, and a joined fetch, of requests
-     * following one another without overlapping, through {@link #readJoinedFetch}, with the same translation of
-     * {@link RangeNotSatisfiableException} into 0 bytes read. Backend exception mapping and any response metadata
-     * captures apply to batched reads exactly as to single reads. A fetch of overlapping or repeated requests reads
-     * into pooled heap scratch through {@code readRange} and is copied into its targets. With the default hooks
-     * ({@link CoalescingPolicy#NONE}, one fetch at a time) the behavior is the interface default: each range read
-     * exactly, in request order, nothing amplified.
+     * <p>With more than one fetch at a time, a request longer than {@link CoalescingPolicy#maxFetchBytes()} may be read
+     * in parallel pieces of at least {@link #minPieceBytes()}, straight into its target. The position of the target
+     * then advances once, when all the fetches have ended, by the bytes read without interruption from the start of the
+     * request. The result counts each piece as a fetch.
      *
-     * <p>Worst-case amplification: the requested bytes plus the gaps the policy merges, at most
-     * {@link CoalescingPolicy#maxFetchBytes()} per fetch.
+     * <p>A fetch of one request, or of a piece of it, goes through {@link #readRange(long, int, ByteBuffer)}, and a
+     * joined fetch, of requests following one another without overlapping, through {@link #readJoinedFetch}, with the
+     * same translation of {@link RangeNotSatisfiableException} into 0 bytes read. Backend exception mapping and any
+     * response metadata captures apply to batched reads exactly as to single reads. A fetch of overlapping or repeated
+     * requests reads into pooled heap scratch through {@code readRange} and is copied into its targets. With the
+     * default hooks ({@link CoalescingPolicy#NONE}, one fetch at a time) the behavior is the interface default: each
+     * range read exactly, in request order, nothing amplified.
+     *
+     * <p>Worst-case amplification: the requested bytes plus the gaps merged by the policy, at most
+     * {@link CoalescingPolicy#maxFetchBytes()} per merged fetch.
      *
      * <p>An override that bypasses this template, and with it {@code readRange} and {@link #fetchReader()}, must
      * translate {@link RangeNotSatisfiableException} into 0-byte results itself.
@@ -163,14 +169,17 @@ public abstract class AbstractRangeReader implements RangeReader {
         if (requests.isEmpty()) {
             return BatchReadResult.EMPTY;
         }
-        List<PlannedFetch> fetches = BatchPlanner.plan(requests, coalescingPolicy());
-        return BatchRunner.run(requests, fetches, fetchReader(), maxConcurrentFetches(), BatchExecutors::shared);
+        // read once: the bound may change between two calls, and the pieces are cut to fill these slots
+        int slots = maxConcurrentFetches();
+        BatchPlan plan = BatchPlanner.plan(requests, coalescingPolicy(), slots, minPieceBytes());
+        return BatchRunner.run(requests, plan.fetches(), fetchReader(), slots, BatchExecutors::shared);
     }
 
     /**
      * The fetch reader of the batched-read template, for a subclass running {@link BatchRunner} itself: a fetch of one
-     * request, or of overlapping requests, goes through {@link #readRange(long, int, ByteBuffer)}, a joined fetch
-     * through {@link #readJoinedFetch}, both translating {@link RangeNotSatisfiableException} into 0 bytes read.
+     * request, of a piece of it, or of overlapping requests, goes through {@link #readRange(long, int, ByteBuffer)}, a
+     * joined fetch through {@link #readJoinedFetch}, both translating {@link RangeNotSatisfiableException} into 0 bytes
+     * read.
      *
      * @return the reader to hand to {@link BatchRunner}
      */
@@ -230,6 +239,17 @@ public abstract class AbstractRangeReader implements RangeReader {
     }
 
     /**
+     * The shortest piece worth a fetch of its own, when a request longer than {@link CoalescingPolicy#maxFetchBytes()}
+     * is read in parallel pieces. The default is {@link BatchSettings#OBJECT_STORE_MIN_PIECE_BYTES}. It has no effect
+     * on a reader with one fetch at a time, because such a reader never cuts a request.
+     *
+     * @return the shortest piece in bytes, positive
+     */
+    protected int minPieceBytes() {
+        return BatchSettings.OBJECT_STORE_MIN_PIECE_BYTES;
+    }
+
+    /**
      * Reads bytes from the source into the target buffer without preparing the buffer for consumption.
      *
      * <p>This is the core template method that concrete implementations must override to provide the actual data
@@ -285,8 +305,8 @@ public abstract class AbstractRangeReader implements RangeReader {
     protected abstract int readRangeNoFlip(long offset, int actualLength, ByteBuffer target);
 
     /**
-     * The reader of the batched-read template: one request or overlapping requests through readRange, joined requests
-     * through the hook.
+     * The reader of the batched-read template: one request, a piece of it, or overlapping requests through readRange,
+     * joined requests through the hook.
      */
     private final class TemplateFetchReader implements FetchReader {
 

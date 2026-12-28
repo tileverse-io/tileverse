@@ -25,6 +25,10 @@ import org.junit.jupiter.api.Test;
 
 class FetchTargetsTest {
 
+    /** The last 20 bytes of a request of 30 bytes at 100 of the object. */
+    private static final PlannedFetch SECOND_PIECE =
+            new PlannedFetch(ByteRange.of(110, 20), List.of(new Slice(0, 0, 20, 10, true)));
+
     /** The bytes of a fetch: byte {@code i} of the fetch is {@code i + 1}, never 0. */
     private static byte[] fetchBytes(int length) {
         byte[] bytes = new byte[length];
@@ -115,6 +119,30 @@ class FetchTargetsTest {
     }
 
     @Test
+    void pieceViewStartsAtItsOffset() {
+        ByteBuffer target = ByteBuffer.allocate(40).position(7);
+        List<RangeRequest> batch = List.of(RangeRequest.of(100, 30, target));
+
+        Region region = FetchTargets.of(SECOND_PIECE, batch).regions().get(0);
+
+        assertThat(region.offsetInFetch()).isZero();
+        assertThat(region.length()).isEqualTo(20);
+        assertThat(region.view().position()).isEqualTo(17);
+        assertThat(region.view().limit()).isEqualTo(37);
+    }
+
+    @Test
+    void rejectsAPieceWithoutRoom() {
+        ByteBuffer target = ByteBuffer.allocate(40);
+        List<RangeRequest> batch = List.of(RangeRequest.of(100, 30, target));
+        target.position(15);
+
+        assertThatThrownBy(() -> FetchTargets.of(SECOND_PIECE, batch))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("25 < 30");
+    }
+
+    @Test
     void writeDropsTheGapBytes() {
         FetchTargets targets = FetchTargets.of(fetchWithAGap, requests);
         byte[] fetched = fetchBytes(30);
@@ -182,6 +210,23 @@ class FetchTargetsTest {
 
         assertThat(counts).containsExactly(10, 0);
         assertThat(requests.get(1).target().position()).isZero();
+    }
+
+    // the pieces of a request are settled together, by BatchCounts
+    @Test
+    void settleOfAPieceMovesNothing() {
+        ByteBuffer target = ByteBuffer.allocate(40).position(7);
+        List<RangeRequest> batch = List.of(RangeRequest.of(100, 30, target));
+        FetchTargets targets = FetchTargets.of(SECOND_PIECE, batch);
+        byte[] fetched = fetchBytes(20);
+        int[] counts = new int[1];
+
+        targets.write(0, ByteBuffer.wrap(fetched), 0, 20);
+        targets.settle(20, counts);
+
+        assertThat(contents(target, 17, 20)).containsExactly(fetched);
+        assertThat(target.position()).isEqualTo(7);
+        assertThat(counts).containsExactly(0);
     }
 
     @Test

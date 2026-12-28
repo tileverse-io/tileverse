@@ -39,8 +39,8 @@ import lombok.extern.slf4j.Slf4j;
  *
  * <p>Batched reads merge nearby ranges and run fetches concurrently on the shared batch executor under the
  * {@link BatchSettings} of the Storage the reader was opened from; worst-case amplification is the requested bytes plus
- * the merged gaps. A fetch joining requests in ascending order without overlap reads through one read channel straight
- * into their targets.
+ * the merged gaps. A request longer than the fetch cap may be read in parallel pieces. A fetch joining requests in
+ * ascending order without overlap reads through one read channel straight into their targets.
  */
 @Slf4j
 final class GoogleCloudStorageRangeReader extends AbstractRangeReader implements RangeReader {
@@ -173,6 +173,11 @@ final class GoogleCloudStorageRangeReader extends AbstractRangeReader implements
     @Override
     protected int maxConcurrentFetches() {
         return batchSettings.concurrencyCap();
+    }
+
+    @Override
+    protected int minPieceBytes() {
+        return batchSettings.minPieceBytes();
     }
 
     @Override

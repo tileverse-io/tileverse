@@ -12,6 +12,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -57,6 +58,22 @@ public final class BatchExecutors {
      */
     public static Executor shared() {
         return Holder.SHARED;
+    }
+
+    /**
+     * Returns how many batch fetches the {@link #shared() shared executor} can run at once.
+     *
+     * @return the size of the platform pool, or {@link Integer#MAX_VALUE} with virtual threads
+     */
+    public static int parallelism() {
+        return parallelismOf(shared());
+    }
+
+    static int parallelismOf(Executor executor) {
+        if (executor instanceof ThreadPoolExecutor pool) {
+            return pool.getMaximumPoolSize();
+        }
+        return Integer.MAX_VALUE;
     }
 
     static int defaultPoolSize() {

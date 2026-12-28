@@ -14,6 +14,8 @@ import io.tileverse.storage.RangeNotSatisfiableException;
 import io.tileverse.storage.RangeReader;
 import io.tileverse.storage.RangeRequest;
 import io.tileverse.storage.StorageException;
+import io.tileverse.storage.batch.BatchCounts;
+import io.tileverse.storage.batch.BatchPlan;
 import io.tileverse.storage.batch.BatchPlanner;
 import io.tileverse.storage.batch.BatchSettings;
 import io.tileverse.storage.batch.CoalescingPolicy;
@@ -61,13 +63,14 @@ import software.amazon.awssdk.services.s3.model.RequestPayer;
  * <h2>Batched and Streaming Reads</h2>
  *
  * {@code readRanges} merges nearby ranges under the {@link BatchSettings} of the Storage opening the reader and fetches
- * the planned ranges in parallel, with one async {@code getObject} each.
+ * the planned ranges in parallel, with one async {@code getObject} each. A request longer than the fetch cap may be
+ * read in parallel pieces, with one {@code getObject} per piece.
  *
  * <p>Range bodies stream straight into their destination, heap or direct, through an {@link AsyncResponseTransformer}
- * writing chunks as they arrive, inside the SDK's retry loop: the caller's target for one request, the targets of its
- * requests for a fetch joining several. No read holds a full-size heap copy of the response; transient heap per read is
- * bounded by the SDK's chunk size, plus one pooled scratch buffer for a fetch of overlapping or repeated requests. Once
- * a read returns or throws, no thread writes its destination.
+ * writing chunks as they arrive, inside the SDK's retry loop: the caller's target for one request or one piece of it,
+ * the targets of its requests for a fetch joining several. No read holds a full-size heap copy of the response;
+ * transient heap per read is bounded by the SDK's chunk size, plus one pooled scratch buffer for a fetch of overlapping
+ * or repeated requests. Once a read returns or throws, no thread writes its destination.
  */
 final class S3RangeReader extends AbstractRangeReader implements RangeReader {
 
@@ -98,7 +101,7 @@ final class S3RangeReader extends AbstractRangeReader implements RangeReader {
      * @param client the client serving the reads
      * @param s3Location the S3 reference (bucket + key)
      * @param requesterPays when {@code true}, requests add {@code x-amz-request-payer: requester}
-     * @param batchSettings the merge policy and in-flight bound for batched reads
+     * @param batchSettings the merge policy, the in-flight bound and the shortest piece for batched reads
      */
     S3RangeReader(S3AsyncClient client, S3Reference s3Location, boolean requesterPays, BatchSettings batchSettings) {
         this.client = Objects.requireNonNull(client, "S3AsyncClient cannot be null");
@@ -154,18 +157,28 @@ final class S3RangeReader extends AbstractRangeReader implements RangeReader {
         return batchSettings.concurrencyCap();
     }
 
+    @Override
+    protected int minPieceBytes() {
+        return batchSettings.minPieceBytes();
+    }
+
     /**
      * Reads a batch with one async {@code getObject} per planned fetch, at most {@link #maxConcurrentFetches()} of them
      * in flight at once, with each completion admitting the next.
      *
+     * <p>A request longer than {@link CoalescingPolicy#maxFetchBytes()} may be read in parallel pieces of at least
+     * {@link #minPieceBytes()}. A piece is a fetch of its own, and streams straight to its place in the target. The
+     * position of the target advances once, when all the fetches have ended, by the bytes read without interruption
+     * from the start of the request. It does not move if a fetch fails.
+     *
      * <p>A fetch answered 416 (entirely past EOF) reports 0 bytes for its entries, exactly like {@code readRange}; any
      * other failure, an {@link Error} included, stops the admission of new fetches and aborts the whole call once the
      * fetches in flight have completed, rethrowing an Error unchanged. Worst-case amplification: the requested bytes
-     * plus the gaps merged by the object-store policy, at most {@link CoalescingPolicy#maxFetchBytes()} per fetch. A
-     * fetch joining requests in ascending order without overlap streams into their targets, and the bytes between two
-     * requests are dropped as they arrive. Only a fetch of overlapping or repeated requests borrows heap scratch, for
-     * its whole extent: peak scratch of one call is at most the in-flight bound times that cap. The result counts one
-     * fetch per async GET issued and, as bytes transferred, the bytes streamed by those GETs.
+     * plus the gaps merged by the object-store policy, at most {@link CoalescingPolicy#maxFetchBytes()} per merged
+     * fetch. A fetch joining requests in ascending order without overlap streams into their targets, and the bytes
+     * between two requests are dropped as they arrive. Only a fetch of overlapping or repeated requests borrows heap
+     * scratch, for its whole extent: peak scratch of one call is at most the in-flight bound times that cap. The result
+     * counts one fetch per async GET issued and, as bytes transferred, the bytes streamed by those GETs.
      *
      * @param requests the ranges to read and their target buffers
      * @return the bytes read per request, in request order, and what the call cost
@@ -176,24 +189,28 @@ final class S3RangeReader extends AbstractRangeReader implements RangeReader {
         if (requests.isEmpty()) {
             return BatchReadResult.EMPTY;
         }
-        List<PlannedFetch> fetches = BatchPlanner.plan(requests, coalescingPolicy());
-        int[] counts = new int[requests.size()];
-        if (fetches.isEmpty()) {
-            return BatchReadResult.of(requests, counts, 0, 0, 0);
+        // read once: the pieces are cut to fill these slots
+        int slots = maxConcurrentFetches();
+        BatchPlan plan = BatchPlanner.plan(requests, coalescingPolicy(), slots, minPieceBytes());
+        BatchCounts counts = BatchCounts.of(requests);
+        if (plan.fetches().isEmpty()) {
+            return BatchReadResult.of(requests, counts.perRequest(), 0, 0, 0);
         }
-        BoundedFetches run = new BoundedFetches(fetches, requests, counts);
+        BoundedFetches run = new BoundedFetches(plan.fetches(), requests, counts);
         try {
-            run.run(maxConcurrentFetches());
+            run.run(slots);
         } catch (CompletionException failure) {
             throw S3Calls.map(failure, s3Location.key());
         }
-        return BatchReadResult.of(requests, counts, run.fetchesLaunched(), run.bytesTransferred(), 0);
+        int[] settled = counts.settle();
+        return BatchReadResult.of(requests, settled, run.fetchesLaunched(), run.bytesTransferred(), 0);
     }
 
     /**
      * Launches the fetches of one batch with a bound on how many are outstanding. Each completion admits the next
      * fetch, the first failure stops admission, and {@link #run} returns only once every launched fetch has completed
-     * whatever its outcome: no thread writes a target after the batch call returns or throws.
+     * whatever its outcome: no thread writes a target after the batch call returns or throws. The caller settles the
+     * counts of the split requests once {@code run} has returned normally.
      *
      * <p>A fetch may complete on the thread that launched it, inside the launch loop. Such a completion updates the
      * counters and leaves the admission to the loop already running, which keeps a plan of many instantly completing
@@ -203,8 +220,8 @@ final class S3RangeReader extends AbstractRangeReader implements RangeReader {
 
         private final List<PlannedFetch> fetches;
         private final List<RangeRequest> requests;
-        private final int[] counts;
-        private final long[] transferredPerFetch;
+        private final BatchCounts counts;
+        private final int[] transferredPerFetch;
         private final CompletableFuture<Void> outcome = new CompletableFuture<>();
 
         private int maxInFlight;
@@ -215,11 +232,11 @@ final class S3RangeReader extends AbstractRangeReader implements RangeReader {
         @Nullable
         private Throwable failure; // guarded by this
 
-        BoundedFetches(List<PlannedFetch> fetches, List<RangeRequest> requests, int[] counts) {
+        BoundedFetches(List<PlannedFetch> fetches, List<RangeRequest> requests, BatchCounts counts) {
             this.fetches = fetches;
             this.requests = requests;
             this.counts = counts;
-            this.transferredPerFetch = new long[fetches.size()];
+            this.transferredPerFetch = new int[fetches.size()];
         }
 
         /** How many fetches were launched, whether or not they completed normally. */
@@ -230,14 +247,14 @@ final class S3RangeReader extends AbstractRangeReader implements RangeReader {
         /** The bytes streamed by the fetches that completed normally. */
         synchronized long bytesTransferred() {
             long total = 0;
-            for (long perFetch : transferredPerFetch) {
+            for (int perFetch : transferredPerFetch) {
                 total += perFetch;
             }
             return total;
         }
 
         /**
-         * Runs every fetch and returns once all launched fetches completed.
+         * Runs every fetch and returns once all launched fetches completed, with the pieces added to the counts.
          *
          * @throws CompletionException wrapping the first fetch failure
          */
@@ -247,6 +264,17 @@ final class S3RangeReader extends AbstractRangeReader implements RangeReader {
                 admit();
             }
             outcome.join();
+            countPieces();
+        }
+
+        /**
+         * Adds the bytes of the pieces to the counts. This happens on the calling thread, after the last completion: a
+         * failure inside a completion, such as an exhausted heap, would leave {@link #run} waiting forever.
+         */
+        private synchronized void countPieces() {
+            for (int i = 0; i < transferredPerFetch.length; i++) {
+                counts.add(fetches.get(i), transferredPerFetch[i]);
+            }
         }
 
         /**
@@ -306,19 +334,20 @@ final class S3RangeReader extends AbstractRangeReader implements RangeReader {
 
         /**
          * Issues one async GET for a fetch, streaming the body into its destination as chunks arrive: the caller's
-         * target for a direct fetch, the targets of its requests for a joined one, pooled heap scratch scattered to its
-         * requests for a fetch of overlapping or repeated requests. A 416 leaves the fetch's entries at 0 and completes
-         * normally; other failures complete the future exceptionally with the mapped storage exception, or with the
-         * {@link Error} unmapped. A failure before the GET goes out, an Error included, is thrown.
+         * target for a direct fetch, the targets of its requests for a joined one, its place in the target of the
+         * request for a piece, pooled heap scratch scattered to its requests for a fetch of overlapping or repeated
+         * requests. A 416 leaves the fetch's entries at 0 and completes normally; other failures complete the future
+         * exceptionally with the mapped storage exception, or with the {@link Error} unmapped. A failure before the GET
+         * goes out, an Error included, is thrown.
          */
         private CompletableFuture<Integer> fetchAsync(PlannedFetch fetch) {
             if (fetch.isDirect()) {
-                return fetchDirect(fetch, requests, counts);
+                return fetchDirect(fetch, requests, counts.perRequest());
             }
             if (fetch.hasDisjointSlices()) {
-                return fetchJoined(fetch, requests, counts);
+                return fetchJoined(fetch, requests, counts.perRequest());
             }
-            return fetchAndScatter(fetch, requests, counts);
+            return fetchAndScatter(fetch, requests, counts.perRequest());
         }
     }
 
@@ -346,8 +375,9 @@ final class S3RangeReader extends AbstractRangeReader implements RangeReader {
     }
 
     /**
-     * Streams a joined fetch straight into the targets of its requests and settles their counts and positions. The
-     * completion closes the body before anything else: no writer may touch a target after the batch returns.
+     * Streams a joined fetch straight into the targets of its requests and settles their counts and positions. A piece
+     * of a large request goes the same way, and its request is settled when the whole batch has ended. The completion
+     * closes the body before anything else: no writer may touch a target after the batch returns.
      */
     @SuppressWarnings("java:S3398") // per-fetch I/O of the reader; the launcher only sequences it
     private CompletableFuture<Integer> fetchJoined(PlannedFetch fetch, List<RangeRequest> requests, int[] counts) {

@@ -8,15 +8,20 @@ package io.tileverse.storage.batch;
 import static io.tileverse.storage.RangeReaderTestSupport.counts;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.awaitility.Awaitility.await;
 
 import io.tileverse.io.ByteRange;
 import io.tileverse.storage.BatchReadResult;
 import io.tileverse.storage.RangeRequest;
 import io.tileverse.storage.StorageException;
+import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
+import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Queue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
@@ -29,13 +34,18 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 class BatchRunnerTest {
 
     private static final int SOURCE_SIZE = 100_000;
+    private static final int TARGET_POSITION = 7;
     private final byte[] source = new byte[SOURCE_SIZE];
     private final List<ByteRange> fetchLog = Collections.synchronizedList(new ArrayList<>());
     private final AtomicInteger active = new AtomicInteger();
@@ -97,6 +107,11 @@ class BatchRunnerTest {
         return requests;
     }
 
+    /** Plans a batch with one slot: no request is cut into pieces. */
+    private static List<PlannedFetch> planWhole(List<RangeRequest> requests, CoalescingPolicy policy) {
+        return BatchPlanner.plan(requests, policy, 1, 1).fetches();
+    }
+
     private void assertContents(List<RangeRequest> requests, int[] counts) {
         for (int i = 0; i < requests.size(); i++) {
             RangeRequest request = requests.get(i);
@@ -114,7 +129,7 @@ class BatchRunnerTest {
     @Test
     void capOfOneRunsSequentiallyWithoutTheExecutor() {
         List<RangeRequest> batch = requests(new long[][] {{0, 100}, {50_000, 200}, {99_990, 50}});
-        List<PlannedFetch> fetches = BatchPlanner.plan(batch, CoalescingPolicy.NONE);
+        List<PlannedFetch> fetches = planWhole(batch, CoalescingPolicy.NONE);
 
         int[] counts = counts(BatchRunner.run(batch, fetches, reader, 1, FORBIDDEN_EXECUTOR));
 
@@ -125,7 +140,7 @@ class BatchRunnerTest {
     @Test
     void singleFetchPlanNeverResolvesTheExecutor() {
         List<RangeRequest> batch = requests(new long[][] {{10, 100}});
-        List<PlannedFetch> fetches = BatchPlanner.plan(batch, CoalescingPolicy.NONE);
+        List<PlannedFetch> fetches = planWhole(batch, CoalescingPolicy.NONE);
 
         int[] counts = counts(BatchRunner.run(batch, fetches, reader, 8, FORBIDDEN_EXECUTOR));
 
@@ -135,7 +150,7 @@ class BatchRunnerTest {
     @Test
     void directFetchWritesTheCallerTarget() {
         List<RangeRequest> batch = requests(new long[][] {{0, 64}});
-        List<PlannedFetch> fetches = BatchPlanner.plan(batch, CoalescingPolicy.NONE);
+        List<PlannedFetch> fetches = planWhole(batch, CoalescingPolicy.NONE);
         List<ByteBuffer> seenTargets = Collections.synchronizedList(new ArrayList<>());
         FetchReader spying = (range, target) -> {
             seenTargets.add(target);
@@ -150,7 +165,7 @@ class BatchRunnerTest {
     @Test
     void joinedFetchGoesToReadJoined() {
         List<RangeRequest> batch = requests(new long[][] {{0, 10}, {20, 10}});
-        List<PlannedFetch> fetches = BatchPlanner.plan(batch, new CoalescingPolicy(64, 1024));
+        List<PlannedFetch> fetches = planWhole(batch, new CoalescingPolicy(64, 1024));
         assertThat(fetches).hasSize(1);
         JoinedRecorder joining = new JoinedRecorder();
 
@@ -164,7 +179,7 @@ class BatchRunnerTest {
     @Test
     void defaultReadJoinedCopiesScratch() {
         List<RangeRequest> batch = requests(new long[][] {{0, 10}, {20, 10}});
-        List<PlannedFetch> fetches = BatchPlanner.plan(batch, new CoalescingPolicy(64, 1024));
+        List<PlannedFetch> fetches = planWhole(batch, new CoalescingPolicy(64, 1024));
 
         int[] counts = counts(BatchRunner.run(batch, fetches, reader, 1, FORBIDDEN_EXECUTOR));
 
@@ -175,7 +190,7 @@ class BatchRunnerTest {
     @Test
     void overlappingFetchScatters() {
         List<RangeRequest> batch = requests(new long[][] {{0, 20}, {10, 20}});
-        List<PlannedFetch> fetches = BatchPlanner.plan(batch, new CoalescingPolicy(64, 1024));
+        List<PlannedFetch> fetches = planWhole(batch, new CoalescingPolicy(64, 1024));
         JoinedRecorder joining = new JoinedRecorder();
 
         int[] counts = counts(BatchRunner.run(batch, fetches, joining, 1, FORBIDDEN_EXECUTOR));
@@ -188,7 +203,7 @@ class BatchRunnerTest {
     @Test
     void joinedFetchSettlesAShortRead() {
         List<RangeRequest> batch = requests(new long[][] {{99_990, 10}, {100_000, 10}});
-        List<PlannedFetch> fetches = BatchPlanner.plan(batch, new CoalescingPolicy(0, 4096));
+        List<PlannedFetch> fetches = planWhole(batch, new CoalescingPolicy(0, 4096));
         JoinedRecorder joining = new JoinedRecorder();
 
         BatchReadResult result = BatchRunner.run(batch, fetches, joining, 1, FORBIDDEN_EXECUTOR);
@@ -201,7 +216,7 @@ class BatchRunnerTest {
     @Test
     void resultCountsTheFetchesAndTheBytesTheyReadGapsIncluded() {
         List<RangeRequest> batch = requests(new long[][] {{0, 10}, {20, 10}, {5_000, 100}});
-        List<PlannedFetch> fetches = BatchPlanner.plan(batch, new CoalescingPolicy(64, 1024));
+        List<PlannedFetch> fetches = planWhole(batch, new CoalescingPolicy(64, 1024));
         assertThat(fetches).hasSize(2);
 
         BatchReadResult result = BatchRunner.run(batch, fetches, reader, 1, FORBIDDEN_EXECUTOR);
@@ -217,7 +232,7 @@ class BatchRunnerTest {
     @Test
     void resultTransfersOnlyWhatAShortFetchRead() {
         List<RangeRequest> batch = requests(new long[][] {{99_990, 10}, {100_010, 10}, {200_000, 10}});
-        List<PlannedFetch> fetches = BatchPlanner.plan(batch, new CoalescingPolicy(200, 4096));
+        List<PlannedFetch> fetches = planWhole(batch, new CoalescingPolicy(200, 4096));
         assertThat(fetches).hasSize(2);
 
         BatchReadResult result = BatchRunner.run(batch, fetches, reader, 1, FORBIDDEN_EXECUTOR);
@@ -228,10 +243,180 @@ class BatchRunnerTest {
                 .isEqualTo(10);
     }
 
+    // the counts of the other requests belong to the caller
+    @Test
+    void runFetchesReadsPartOfABatch() {
+        List<RangeRequest> batch = requests(new long[][] {{0, 100}, {50_000, 200}, {99_990, 50}});
+        List<PlannedFetch> fetches = planWhole(batch, CoalescingPolicy.NONE);
+        List<PlannedFetch> lastTwo = fetches.subList(1, 3);
+        BatchCounts counts = BatchCounts.of(batch);
+        counts.perRequest()[0] = 42;
+
+        long transferred = BatchRunner.runFetches(batch, lastTwo, reader, 1, FORBIDDEN_EXECUTOR, counts);
+
+        assertThat(transferred).isEqualTo(210);
+        assertThat(counts.settle()).containsExactly(42, 200, 10);
+        assertThat(fetchLog).containsExactly(ByteRange.of(50_000, 200), ByteRange.of(99_990, 50));
+    }
+
+    // the fetches of a batch may run in several rounds, and a split request is settled after the last one
+    @Test
+    void runFetchesLeavesTheSettlement() {
+        List<RangeRequest> batch = List.of(largeRequest(ByteBuffer.allocate(1_100)));
+        BatchCounts counts = BatchCounts.of(batch);
+
+        BatchRunner.runFetches(batch, inFourPieces(batch), reader, 1, FORBIDDEN_EXECUTOR, counts);
+
+        assertThat(batch.get(0).target().position()).isEqualTo(TARGET_POSITION);
+        assertThat(counts.settle()).containsExactly(1_000);
+        assertThat(batch.get(0).target().position()).isEqualTo(TARGET_POSITION + 1_000);
+    }
+
+    /** Each row is the size of an object, and how many bytes of {@link #largeRequest} it holds. */
+    static Stream<Arguments> objectSizes() {
+        return Stream.of(
+                Arguments.of(5_000, 1_000),
+                Arguments.of(1_050, 950),
+                Arguments.of(650, 550),
+                Arguments.of(600, 500),
+                Arguments.of(200, 100),
+                Arguments.of(50, 0));
+    }
+
+    @ParameterizedTest
+    @MethodSource("objectSizes")
+    void splitRequestSettlesOnce(int objectSize, int expected) {
+        assertSplitRequestReads(objectSize, expected, ByteBuffer.allocate(1_100));
+        assertSplitRequestReads(objectSize, expected, ByteBuffer.allocateDirect(1_100));
+    }
+
+    private void assertSplitRequestReads(int objectSize, int expected, ByteBuffer target) {
+        List<RangeRequest> batch = List.of(largeRequest(target));
+        FetchReader objectReader = readerOfAnObject(objectSize);
+
+        BatchReadResult result = BatchRunner.run(batch, inFourPieces(batch), objectReader, 4, BatchExecutors::shared);
+
+        assertThat(counts(result)).containsExactly(expected);
+        assertThat(result.fetches()).isEqualTo(4);
+        assertThat(result.bytesTransferred()).isEqualTo(expected);
+        assertThat(target.position()).isEqualTo(TARGET_POSITION + expected);
+        assertThat(target.slice(TARGET_POSITION, expected)).isEqualTo(ByteBuffer.wrap(source, 100, expected));
+        assertNothingWrittenAround(target);
+    }
+
+    private static void assertNothingWrittenAround(ByteBuffer target) {
+        int requestEnd = TARGET_POSITION + 1_000;
+        int roomLeft = target.capacity() - requestEnd;
+        assertThat(target.slice(0, TARGET_POSITION)).isEqualTo(ByteBuffer.allocate(TARGET_POSITION));
+        assertThat(target.duplicate().clear().slice(requestEnd, roomLeft)).isEqualTo(ByteBuffer.allocate(roomLeft));
+    }
+
+    // the third and the fourth piece are whole, but their bytes come after a hole
+    @Test
+    void aShortPieceEndsTheCount() {
+        List<RangeRequest> batch = List.of(largeRequest(ByteBuffer.allocate(1_100)));
+        FetchReader shortSecondPiece = (range, target) -> {
+            if (range.offset() == 350) {
+                return reader.read(ByteRange.of(350, 100), target);
+            }
+            return reader.read(range, target);
+        };
+
+        BatchReadResult result =
+                BatchRunner.run(batch, inFourPieces(batch), shortSecondPiece, 4, BatchExecutors::shared);
+
+        assertThat(counts(result)).containsExactly(350);
+        assertThat(result.bytesTransferred()).isEqualTo(850);
+        assertThat(batch.get(0).target().position()).isEqualTo(TARGET_POSITION + 350);
+    }
+
+    @Test
+    void failedPieceLeavesThePosition() {
+        List<RangeRequest> batch = List.of(largeRequest(ByteBuffer.allocate(1_100)));
+        List<PlannedFetch> pieces = inFourPieces(batch);
+        FetchReader failingOnTheThirdPiece = (range, target) -> {
+            if (range.offset() == 600) {
+                throw new StorageException("boom");
+            }
+            return reader.read(range, target);
+        };
+
+        assertThatThrownBy(() -> BatchRunner.run(batch, pieces, failingOnTheThirdPiece, 1, FORBIDDEN_EXECUTOR))
+                .isInstanceOf(StorageException.class);
+
+        assertThat(fetchLog).hasSize(2);
+        assertThat(batch.get(0).target().position()).isEqualTo(TARGET_POSITION);
+    }
+
+    // the four pieces are in flight when the third one fails
+    @Test
+    void failureBesidePiecesInFlight() {
+        List<RangeRequest> batch = List.of(largeRequest(ByteBuffer.allocate(1_100)));
+        List<PlannedFetch> pieces = inFourPieces(batch);
+        CountDownLatch allInFlight = new CountDownLatch(4);
+        FetchReader failingOnTheThirdPiece = (range, target) -> {
+            allInFlight.countDown();
+            awaitQuietly(allInFlight);
+            if (range.offset() == 600) {
+                throw new StorageException("boom");
+            }
+            return reader.read(range, target);
+        };
+        ExecutorService helpers = Executors.newFixedThreadPool(3);
+        try {
+            assertThatThrownBy(() -> BatchRunner.run(batch, pieces, failingOnTheThirdPiece, 4, () -> helpers))
+                    .isInstanceOf(StorageException.class)
+                    .hasMessage("boom");
+        } finally {
+            helpers.shutdownNow();
+        }
+
+        assertThat(fetchLog).as("the other pieces were read").hasSize(3);
+        assertThat(batch.get(0).target().position()).isEqualTo(TARGET_POSITION);
+    }
+
+    // scratch buffers are on the heap
+    @Test
+    void piecesBorrowNoScratch() {
+        List<RangeRequest> batch = List.of(largeRequest(ByteBuffer.allocateDirect(1_100)));
+        List<ByteBuffer> buffersRead = new ArrayList<>();
+        FetchReader spying = (range, target) -> {
+            buffersRead.add(target);
+            return reader.read(range, target);
+        };
+
+        BatchRunner.run(batch, inFourPieces(batch), spying, 1, FORBIDDEN_EXECUTOR);
+
+        assertThat(buffersRead).hasSize(4).allMatch(ByteBuffer::isDirect);
+    }
+
+    /** A request of 1000 bytes from offset 100, into {@code target} at {@link #TARGET_POSITION}. */
+    private static RangeRequest largeRequest(ByteBuffer target) {
+        return RangeRequest.of(100, 1_000, target.position(TARGET_POSITION));
+    }
+
+    private static List<PlannedFetch> inFourPieces(List<RangeRequest> batch) {
+        List<PlannedFetch> pieces =
+                BatchPlanner.plan(batch, new CoalescingPolicy(0, 300), 4, 100).fetches();
+        assertThat(pieces).hasSize(4).allMatch(PlannedFetch::isPiece);
+        return pieces;
+    }
+
+    /** Reads an object holding the first {@code size} bytes of the source. */
+    private FetchReader readerOfAnObject(int size) {
+        return (range, target) -> {
+            int available = (int) Math.max(0, Math.min(range.length(), size - range.offset()));
+            if (available > 0) {
+                target.put(source, (int) range.offset(), available);
+            }
+            return available;
+        };
+    }
+
     @Test
     void shortFetchClampsItsSlices() {
         List<RangeRequest> batch = requests(new long[][] {{99_990, 10}, {100_010, 10}, {100_100, 5}});
-        List<PlannedFetch> fetches = BatchPlanner.plan(batch, new CoalescingPolicy(200, 4096));
+        List<PlannedFetch> fetches = planWhole(batch, new CoalescingPolicy(200, 4096));
         assertThat(fetches).hasSize(1);
 
         int[] counts = counts(BatchRunner.run(batch, fetches, reader, 1, FORBIDDEN_EXECUTOR));
@@ -247,7 +432,7 @@ class BatchRunnerTest {
             ranges[i] = new long[] {i * 8_000L, 500};
         }
         List<RangeRequest> batch = requests(ranges);
-        List<PlannedFetch> fetches = BatchPlanner.plan(batch, CoalescingPolicy.NONE);
+        List<PlannedFetch> fetches = planWhole(batch, CoalescingPolicy.NONE);
         ExecutorService executor = Executors.newFixedThreadPool(4);
         try {
             int[] counts = counts(BatchRunner.run(batch, fetches, reader, 3, () -> executor));
@@ -264,7 +449,7 @@ class BatchRunnerTest {
     @Test
     void queuedHelperIsNotAwaited() throws Exception {
         List<RangeRequest> batch = requests(new long[][] {{0, 10}, {1_000, 10}});
-        List<PlannedFetch> fetches = BatchPlanner.plan(batch, CoalescingPolicy.NONE);
+        List<PlannedFetch> fetches = planWhole(batch, CoalescingPolicy.NONE);
         CountDownLatch releasePool = new CountDownLatch(1);
         ExecutorService busyPool = Executors.newSingleThreadExecutor();
         ExecutorService caller = Executors.newSingleThreadExecutor();
@@ -287,10 +472,35 @@ class BatchRunnerTest {
         }
     }
 
+    // The pool may keep a retired helper queued long after the call
+    @Test
+    void retiredHelperDropsTheTargets() {
+        Queue<Runnable> busyPool = new ArrayDeque<>();
+        WeakReference<ByteBuffer> target = readWithQueuedHelper(busyPool);
+
+        await().atMost(Duration.ofSeconds(5)).until(() -> isCollected(target));
+
+        assertThat(busyPool).as("the helper is queued to the end").hasSize(1);
+    }
+
+    /** Returns the target of a batch read by the calling thread alone, with its helper left in {@code queue}. */
+    private WeakReference<ByteBuffer> readWithQueuedHelper(Queue<Runnable> queue) {
+        List<RangeRequest> batch = requests(new long[][] {{0, 10}, {1_000, 10}});
+        List<PlannedFetch> fetches = planWhole(batch, CoalescingPolicy.NONE);
+        BatchRunner.run(batch, fetches, reader, 2, () -> queue::add);
+        return new WeakReference<>(batch.get(0).target());
+    }
+
+    @SuppressWarnings("java:S1215") // the test asks whether the target can be collected
+    private static boolean isCollected(WeakReference<?> reference) {
+        System.gc();
+        return reference.get() == null;
+    }
+
     @Test
     void firstFailureIsRethrownAfterTheRestDrain() {
         List<RangeRequest> batch = requests(new long[][] {{0, 10}, {1_000, 10}, {2_000, 10}, {3_000, 10}});
-        List<PlannedFetch> fetches = BatchPlanner.plan(batch, CoalescingPolicy.NONE);
+        List<PlannedFetch> fetches = planWhole(batch, CoalescingPolicy.NONE);
         StorageException boom = new StorageException("fetch 1 failed");
         FetchReader failing = (range, target) -> {
             if (range.offset() == 1_000) {
@@ -315,7 +525,7 @@ class BatchRunnerTest {
     @Test
     void aFailureIsThrownOnlyAfterTheFetchesInFlightCompleted() throws Exception {
         List<RangeRequest> batch = requests(new long[][] {{0, 10}, {1_000, 10}, {2_000, 10}});
-        List<PlannedFetch> fetches = BatchPlanner.plan(batch, CoalescingPolicy.NONE);
+        List<PlannedFetch> fetches = planWhole(batch, CoalescingPolicy.NONE);
         CountDownLatch slowFetchStarted = new CountDownLatch(1);
         CountDownLatch failureThrown = new CountDownLatch(1);
         CountDownLatch releaseSlowFetch = new CountDownLatch(1);
@@ -362,7 +572,7 @@ class BatchRunnerTest {
     @Test
     void anErrorOnTheCallingThreadIsThrownOnlyAfterTheFetchesInFlightCompleted() throws Exception {
         List<RangeRequest> batch = eightSeparateRanges();
-        List<PlannedFetch> fetches = BatchPlanner.plan(batch, CoalescingPolicy.NONE);
+        List<PlannedFetch> fetches = planWhole(batch, CoalescingPolicy.NONE);
         int helpers = 3;
         OutOfMemoryError heapExhausted = new OutOfMemoryError("Java heap space");
         AtomicReference<Thread> callingThread = new AtomicReference<>();
@@ -418,7 +628,7 @@ class BatchRunnerTest {
     @Test
     void anErrorOnAnotherWorkerIsRethrownUnchanged() {
         List<RangeRequest> batch = requests(new long[][] {{0, 10}, {1_000, 10}, {2_000, 10}});
-        List<PlannedFetch> fetches = BatchPlanner.plan(batch, CoalescingPolicy.NONE);
+        List<PlannedFetch> fetches = planWhole(batch, CoalescingPolicy.NONE);
         Thread callingThread = Thread.currentThread();
         OutOfMemoryError heapExhausted = new OutOfMemoryError("Java heap space");
         CountDownLatch helperFailed = new CountDownLatch(1);
@@ -448,7 +658,7 @@ class BatchRunnerTest {
     @Timeout(10)
     void aFailureToStartAWorkerIsThrownOnlyAfterTheStartedWorkerStopped() throws Exception {
         List<RangeRequest> batch = eightSeparateRanges();
-        List<PlannedFetch> fetches = BatchPlanner.plan(batch, CoalescingPolicy.NONE);
+        List<PlannedFetch> fetches = planWhole(batch, CoalescingPolicy.NONE);
         int helpers = 3;
         OutOfMemoryError noThreadLeft = new OutOfMemoryError("unable to create native thread");
         AtomicReference<Thread> callingThread = new AtomicReference<>();
@@ -528,7 +738,7 @@ class BatchRunnerTest {
     @Test
     void sequentialFailurePropagates() {
         List<RangeRequest> batch = requests(new long[][] {{0, 10}});
-        List<PlannedFetch> fetches = BatchPlanner.plan(batch, CoalescingPolicy.NONE);
+        List<PlannedFetch> fetches = planWhole(batch, CoalescingPolicy.NONE);
         FetchReader failing = (range, target) -> {
             throw new StorageException("boom");
         };

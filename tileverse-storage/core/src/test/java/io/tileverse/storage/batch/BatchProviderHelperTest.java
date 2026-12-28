@@ -38,7 +38,24 @@ class BatchProviderHelperTest {
         assertThat(objectStore.maxGapBytes()).isBetween(340_000, 360_000);
         assertThat(http.maxGapBytes()).isBetween(225_000, 240_000);
         assertThat(objectStore.maxFetchBytes()).isEqualTo(CoalescingPolicy.DEFAULT_MAX_FETCH_BYTES);
-        assertThat(objectStore.maxInFlightFetches()).isEqualTo(BatchSettings.DEFAULT_MAX_IN_FLIGHT_FETCHES);
+        assertThat(objectStore.maxInFlightFetches()).isEmpty();
+        assertThat(http.maxInFlightFetches()).isEmpty();
+    }
+
+    @Test
+    void shortestPieceFollowsTheBackend() {
+        StorageConfig unset = new StorageConfig(BASE);
+        StorageConfig set = new StorageConfig(BASE)
+                .setParameter(BatchProviderHelper.BATCH_MAX_GAP, 100)
+                .setParameter(BatchProviderHelper.BATCH_MAX_FETCH, 2048)
+                .setParameter(BatchProviderHelper.BATCH_MAX_IN_FLIGHT_FETCHES, 2);
+
+        assertThat(List.of(unset, set)).allSatisfy(config -> {
+            assertThat(BatchProviderHelper.objectStoreSettings(config).minPieceBytes())
+                    .isEqualTo(BatchSettings.OBJECT_STORE_MIN_PIECE_BYTES);
+            assertThat(BatchProviderHelper.httpSettings(config).minPieceBytes())
+                    .isEqualTo(BatchSettings.HTTP_MIN_PIECE_BYTES);
+        });
     }
 
     @Test
@@ -50,7 +67,7 @@ class BatchProviderHelperTest {
         BatchSettings settings = BatchProviderHelper.httpSettings(config);
 
         assertThat(settings.maxGapBytes()).isEqualTo(-1);
-        assertThat(settings.maxInFlightFetches()).isZero();
+        assertThat(settings.maxInFlightFetches()).hasValue(0);
     }
 
     @Test

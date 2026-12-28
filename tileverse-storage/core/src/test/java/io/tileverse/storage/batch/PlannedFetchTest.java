@@ -37,6 +37,23 @@ class PlannedFetchTest {
     }
 
     @Test
+    void aPieceIsNotDirect() {
+        PlannedFetch firstPiece = new PlannedFetch(ByteRange.of(100, 10), List.of(new Slice(0, 0, 10, 0, true)));
+        PlannedFetch secondPiece = new PlannedFetch(ByteRange.of(110, 10), List.of(new Slice(0, 0, 10, 10, true)));
+
+        assertThat(List.of(firstPiece, secondPiece)).allMatch(PlannedFetch::isPiece);
+        assertThat(List.of(firstPiece, secondPiece)).noneMatch(PlannedFetch::isDirect);
+    }
+
+    @Test
+    void wholeRequestsAreNotPieces() {
+        PlannedFetch direct = new PlannedFetch(ByteRange.of(0, 10), List.of(new Slice(0, 0, 10)));
+        PlannedFetch joined = new PlannedFetch(ByteRange.of(0, 30), List.of(new Slice(0, 0, 10), new Slice(1, 20, 10)));
+
+        assertThat(List.of(direct, joined)).noneMatch(PlannedFetch::isPiece);
+    }
+
+    @Test
     void disjointSlicesFollowOneAnother() {
         ByteRange range = ByteRange.of(0, 30);
         assertThat(new PlannedFetch(range, List.of(new Slice(0, 0, 30))).hasDisjointSlices())

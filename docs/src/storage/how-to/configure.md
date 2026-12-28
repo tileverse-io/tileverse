@@ -187,10 +187,27 @@ The object-store and HTTP providers accept three parameters that tune how the re
 | Parameter | Description | Default |
 | :--- | :--- | :--- |
 | `storage.batch.max-gap` | Largest gap, in bytes, between two ranges of a batch fetched along with them as one request; negative disables merging | derived from the backend's connection profile: about 350 KB for object stores, 230 KB for HTTP |
-| `storage.batch.max-fetch` | Upper bound, in bytes, on one merged fetch | 32 MiB |
-| `storage.batch.max-in-flight-fetches` | Fetches of one batch in flight at once; 0 removes the bound | 8 |
+| `storage.batch.max-fetch` | Upper bound, in bytes, on one merged fetch. A longer single range may be read in parallel pieces | 32 MiB |
+| `storage.batch.max-in-flight-fetches` | Fetches of one batch in flight at once; 0 removes the bound | 8, or up to 32 over HTTP/2 against a server refusing multi-range requests |
 
 The gap is a property of the deployment: measure it per latency and bandwidth profile with the `BatchReadResult` every `readRanges` call returns. Two stores on different endpoints can be tuned apart, since each `Storage` resolves the three values once when it is created.
+
+A piece of a long range holds at least 8 MiB, or 16 MiB over HTTP. The number of pieces follows `storage.batch.max-in-flight-fetches`: with 1, the batch reads one fetch at a time and cuts no range. [Batched reads](../explanation/internals.md#batched-reads) explains the rule.
+
+With the `pool` executor, the default before Java 24, the pieces read over HTTP, Azure and Google Cloud Storage run on the threads of one pool, shared by the process. If the large reads at once outnumber the threads, a read may find no free thread. The calling thread then reads the pieces one after the other. Each piece waits for its own first byte, and the read takes longer than one request for the whole range. S3 reads need no thread of the pool.
+
+An application on Java 17 or 21 with many large reads at once can do one of these:
+
+- Raise `io.tileverse.storage.batch.pool.size` to about 8 threads per large read expected at once. A process sends at most 50 requests at once to one HTTP server, and more threads than that add nothing for it.
+- Set `storage.batch.max-in-flight-fetches` to 1. The ranges are not cut then, and a batch reads one fetch at a time.
+
+For example, with a first byte after 1.2 s and 26 MB/s per request, 16 reads of 128 MiB at once took 9.3 s with a pool of 8, 5.1 s with a pool of 64, and 6.7 s when each was one request.
+
+Over HTTP the pieces also wait for the limit of 50 requests per server, with any executor. In the same example, 32 reads at once took 8.2 s with a pool of 64, and 7.1 s when each was one request. Against an HTTP/1.1 server, raise `io.tileverse.storage.http-client.max-concurrency`. The second item of the list helps with any server.
+
+Some HTTP servers refuse a request for several ranges. A batch then sends one GET per merged range. Over HTTP/2 up to 32 of them are in flight, if `storage.batch.max-in-flight-fetches` is not set. The 32 need virtual threads, used from Java 24 on, or a larger pool. With the `pool` executor the number is the size of the pool, at least 8 and at most 32: raise `io.tileverse.storage.batch.pool.size` to get more. [System Properties](#system-properties) describes both executors.
+
+A value set by you always wins, including 8. In 2.1 the parameter declared 8 as its default, and a configuration saved with that default has an explicit 8. It keeps 8 requests in flight until you remove the parameter.
 
 ### System Properties
 
@@ -201,13 +218,15 @@ The executor behind batched fetches is shared by the whole JVM and picked once, 
 | `io.tileverse.storage.batch.executor` | Executor for batched fetches: `auto` (virtual threads on Java 24+, `pool` before), `virtual` or `pool` | `auto` |
 | `io.tileverse.storage.batch.pool.size` | Size of the `pool` executor | the larger of 8 and the processor count |
 
-The S3 connection pool and the cache pools take six settings, each read from its system property and then from its environment variable:
+The S3 connection pool, the HTTP backend and the cache pools take eight settings, each read from its system property and then from its environment variable:
 
 | Property | Environment variable | Description | Default |
 | :--- | :--- | :--- | :--- |
 | `io.tileverse.storage.s3-http-client.max-concurrency` | `IO_TILEVERSE_STORAGE_S3HTTPCLIENT_MAXCONCURRENCY` | Connections pooled per host, shared by single reads, batches and uploads | a tenth of the memory limit seen by the JVM, or of four times its maximum heap when that is smaller, divided by 7 MiB, between 50 and 500 |
 | `io.tileverse.storage.s3-http-client.connection-timeout` | `IO_TILEVERSE_STORAGE_S3HTTPCLIENT_CONNECTIONTIMEOUT` | Longest wait for a connection to open | 2 seconds |
 | `io.tileverse.storage.s3-http-client.connection-acquisition-timeout` | `IO_TILEVERSE_STORAGE_S3HTTPCLIENT_CONNECTIONACQUISITIONTIMEOUT` | Longest wait of a request for a pooled connection | 30 seconds |
+| `io.tileverse.storage.http-client.max-concurrency` | `IO_TILEVERSE_STORAGE_HTTPCLIENT_MAXCONCURRENCY` | Range requests in flight per HTTP server, shared by the readers of the process | 50 |
+| `io.tileverse.storage.http-client.stalled-server-timeout` | `IO_TILEVERSE_STORAGE_HTTPCLIENT_STALLEDSERVERTIMEOUT` | How long an HTTP server may send no byte before the reads waiting for their turn fail | 30 seconds |
 | `io.tileverse.cache.data.max-size` | `IO_TILEVERSE_CACHE_DATA_MAXSIZE` | Budget of the data cache pool | `20%` |
 | `io.tileverse.cache.metadata.max-size` | `IO_TILEVERSE_CACHE_METADATA_MAXSIZE` | Budget of the metadata cache pool | `10%` |
 | `io.tileverse.cache.data.max-read-size` | `IO_TILEVERSE_CACHE_DATA_MAXREADSIZE` | Largest read kept by the byte-range cache, as a byte count | `16M` |
@@ -215,3 +234,11 @@ The S3 connection pool and the cache pools take six settings, each read from its
 A duration reads as ISO-8601 (`PT30S`) or as a number and a unit (`30s`, `500ms`). [Caching Layers](#caching-layers) describes the cache pools and the format of a size.
 
 A multipart upload keeps at most an eighth of the pool in flight, 6 connections of 50; the rest serves single reads, batches and other uploads.
+
+The two HTTP settings are read when the process opens its first `Storage` on a server. An invalid value fails the open.
+
+!!! warning "Keep the HTTP limit below the streams of an HTTP/2 server"
+
+    An HTTP/2 server limits the streams of a connection, usually to 100 or more. With `io.tileverse.storage.http-client.max-concurrency` above that number, GETs fail with `too many concurrent streams`. Leave some room: `HEAD` requests and the streams of `Storage.read` need streams too, and do not count for the limit.
+
+[How tileverse-storage works](../explanation/internals.md#clients-and-connections) explains what the limit counts.

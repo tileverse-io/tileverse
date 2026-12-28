@@ -16,6 +16,8 @@ This page starts with common error messages and their usual causes. The sections
 | `No Application Default Credentials found for Google Cloud Storage` | No Google credentials found | [GCS credentials](#gcs-credentials) |
 | `NotFoundException` | The object does not exist | Check the key and the URI of the container |
 | `TransientStorageException: Connection timeout after ...` | A network timeout | [Connection timeouts](#connection-timeouts) |
+| `TransientStorageException: No byte received from ...` | An HTTP server stopped answering while other reads waited for their turn | [Stalled HTTP server](#stalled-http-server) |
+| `IOException: too many concurrent streams` | More requests in flight than the streams allowed by an HTTP/2 server | [Too many concurrent streams](#too-many-concurrent-streams) |
 | `Connection Manager failed to acquire a connection within the defined timeout` | Too many S3 requests in flight | [S3 requests waiting for a connection](#s3-requests-waiting-for-a-connection) |
 | `Response missing required ETag header` | A caller-built `crtBuilder` S3 client against an S3-compatible service | [S3-compatible services without an ETag header](#s3-compatible-services-without-an-etag-header) |
 | `IOException: Too many open files` | Many local readers in use at once | [Too many open files](#too-many-open-files) |
@@ -142,6 +144,23 @@ try (Storage storage = StorageFactory.open(parent, props);
 ```
 
 For S3, raise the `io.tileverse.storage.s3-http-client.connection-timeout` system property, 2 seconds by default; see [System Properties](configure.md#system-properties). For a client setting without a parameter, build the SDK client yourself and pass it to the provider, as described in [Configure for performance](configure.md#provider-specific-tuning).
+
+### Stalled HTTP server
+
+Reads fail with `TransientStorageException: No byte received from https://server.example:443 for PT30S while waiting for one of its requests in flight to end`. A process sends at most 50 range requests at once to one HTTP server, and the other reads wait for their turn. A waiting read fails when the server has sent no byte to any of those requests for 30 seconds. A server that is only slow keeps sending bytes, and the reads wait for it as long as needed.
+
+Check the server and the network first. Raising `io.tileverse.storage.http-client.max-concurrency` does not help against a server that stopped answering. If the server needs more than 30 seconds to send the first byte of its answers, raise `io.tileverse.storage.http-client.stalled-server-timeout`. [System Properties](configure.md#system-properties) describes both settings.
+
+The library does not cancel the requests in flight, because it has no response timeout. A request never ends if its connection died without being closed, and it keeps its place among the 50. Once such requests hold all the places, the reads of that server keep failing, even after the server answers again. Restart the process then.
+
+### Too many concurrent streams
+
+Reads fail with `TransientStorageException: Range read failed for ...`, caused by `IOException: too many concurrent streams`. The JDK HTTP client sends the requests to an HTTP/2 server over one connection, and fails a request above the number of streams allowed by the server. The limit of 50 range requests per server stays below the 100 streams or more allowed by most servers. The error means one of these:
+
+- The server allows fewer streams, or `io.tileverse.storage.http-client.max-concurrency` was raised above them. Set it below the streams allowed by the server.
+- Many streams of `Storage.read` are open at once. They do not count for the limit: close each one when done with it.
+- The application sends requests of its own through the `HttpClient` passed to `HttpStorageProvider.open`. Lower the limit to leave streams for them.
+
 ### Proxy
 
 The HTTP and S3 backends use the proxy settings of the JVM:

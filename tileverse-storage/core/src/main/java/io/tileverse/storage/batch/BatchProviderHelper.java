@@ -11,6 +11,7 @@ import io.tileverse.storage.StorageConfig;
 import io.tileverse.storage.StorageParameter;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.OptionalInt;
 
 /**
  * The {@code storage.batch.*} parameters shared by the object-store and HTTP providers, and their resolution into a
@@ -39,13 +40,17 @@ public final class BatchProviderHelper {
             .group(GROUP_BATCH)
             .build();
 
-    /** Upper bound on one merged fetch. Key {@code storage.batch.max-fetch}. */
+    /**
+     * Upper bound on one merged fetch, and the length above which a single range may be read in parallel pieces. Key
+     * {@code storage.batch.max-fetch}.
+     */
     public static final StorageParameter<Integer> BATCH_MAX_FETCH = StorageParameter.builder()
             .key("storage.batch.max-fetch")
             .title("Largest merged fetch")
             .description("""
                     Upper bound, in bytes, on a single merged fetch. Ranges whose merged extent would exceed it are \
-                    fetched separately. Bounds the heap scratch borrowed by a fetch of overlapping or repeated \
+                    fetched separately. A longer single range may be read in parallel pieces of at least 8 MiB, or \
+                    16 MiB over HTTP. Bounds the heap scratch borrowed by a fetch of overlapping or repeated \
                     ranges; other merged fetches land straight in their targets. Default 32 MiB.
                     """)
             .type(Integer.class)
@@ -60,11 +65,11 @@ public final class BatchProviderHelper {
             .description("""
                     How many fetches of one batched read may be in flight at once; each completion admits the next. \
                     Peak scratch memory of a batch is at most this bound times the largest merged fetch. Zero \
-                    removes the bound. Default 8.
+                    removes the bound. Default 8. A batch over HTTP/2 against a server that refused a multi-range \
+                    request may have up to 32.
                     """)
             .type(Integer.class)
             .group(GROUP_BATCH)
-            .defaultValue(BatchSettings.DEFAULT_MAX_IN_FLIGHT_FETCHES)
             .build();
 
     private static final List<StorageParameter<?>> PARAMS =
@@ -116,7 +121,9 @@ public final class BatchProviderHelper {
     private static BatchSettings resolve(StorageConfig config, BatchSettings defaults) {
         int maxGap = config.getParameter(BATCH_MAX_GAP).orElse(defaults.maxGapBytes());
         int maxFetch = config.getParameter(BATCH_MAX_FETCH).orElse(defaults.maxFetchBytes());
-        int maxInFlight = config.getParameter(BATCH_MAX_IN_FLIGHT_FETCHES).orElse(defaults.maxInFlightFetches());
-        return new BatchSettings(maxGap, maxFetch, maxInFlight);
+        OptionalInt maxInFlight = config.getParameter(BATCH_MAX_IN_FLIGHT_FETCHES)
+                .map(OptionalInt::of)
+                .orElse(defaults.maxInFlightFetches());
+        return new BatchSettings(maxGap, maxFetch, maxInFlight, defaults.minPieceBytes());
     }
 }

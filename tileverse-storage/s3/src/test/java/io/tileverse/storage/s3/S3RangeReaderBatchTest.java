@@ -12,7 +12,9 @@ import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -24,12 +26,14 @@ import io.tileverse.storage.AccessDeniedException;
 import io.tileverse.storage.BatchReadResult;
 import io.tileverse.storage.RangeRequest;
 import io.tileverse.storage.StorageException;
+import io.tileverse.storage.batch.BatchCounts;
 import io.tileverse.storage.batch.BatchSettings;
 import io.tileverse.storage.batch.CoalescingPolicy;
 import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.OptionalInt;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -38,10 +42,13 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.IntStream;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.MockedStatic;
@@ -65,6 +72,11 @@ class S3RangeReaderBatchTest {
     private static final int OBJECT_SIZE = 4 * 1024 * 1024;
     /** Small against the ranges read, large enough to keep the tests quick. */
     private static final int CHUNK_SIZE = 4096;
+
+    /** The length of {@link #largeRequest}, read in pieces of 10000 bytes by {@link #readerOfFourPieces()}. */
+    private static final int LARGE_LENGTH = 40_000;
+
+    private static final int TARGET_POSITION = 7;
 
     private static final byte[] OBJECT = bytesFor(0, OBJECT_SIZE);
 
@@ -242,6 +254,120 @@ class S3RangeReaderBatchTest {
 
         assertContents(requests, counts(result));
         assertThat(result.fetches()).isEqualTo(4);
+    }
+
+    /**
+     * How many bytes of {@link #largeRequest} are in the object. The object ends after the request, inside its last,
+     * second and first piece, between two pieces, and before the request.
+     */
+    static IntStream bytesInTheObject() {
+        return IntStream.of(LARGE_LENGTH, 35_000, 15_000, 4_000, 20_000, 0);
+    }
+
+    // the stub answers a piece before the reader asks for the next one, and the next one still finds its place
+    @ParameterizedTest
+    @MethodSource("bytesInTheObject")
+    void splitRequestSettlesOnce(int expected) {
+        object.installAsync(asyncClient);
+
+        assertSplitRequestReads(expected, ByteBuffer.allocate(LARGE_LENGTH + 100));
+        assertSplitRequestReads(expected, ByteBuffer.allocateDirect(LARGE_LENGTH + 100));
+    }
+
+    private void assertSplitRequestReads(int expected, ByteBuffer target) {
+        long offset = OBJECT_SIZE - (long) expected;
+        RangeRequest request = largeRequest(offset, target);
+
+        BatchReadResult result = readerOfFourPieces().readRanges(List.of(request));
+
+        assertThat(counts(result)).containsExactly(expected);
+        assertThat(result.fetches()).isEqualTo(4);
+        assertThat(result.bytesTransferred()).isEqualTo(expected);
+        assertThat(target.position()).isEqualTo(TARGET_POSITION + expected);
+        byte[] expectedTarget = new byte[target.capacity()];
+        System.arraycopy(bytesFor(offset, expected), 0, expectedTarget, TARGET_POSITION, expected);
+        assertThat(contents(target, 0, target.capacity())).isEqualTo(expectedTarget);
+    }
+
+    @Test
+    void splitRequestBesideSmallOnes() {
+        object.installAsync(asyncClient);
+        List<RangeRequest> requests = batchOf(new long[][] {{2_000_000, 300}, {1_000_000, LARGE_LENGTH}, {0, 100}});
+
+        BatchReadResult result = readerOfFourPieces().readRanges(requests);
+
+        assertContents(requests, counts(result));
+        assertThat(result.fetches()).as("three pieces and two small fetches").isEqualTo(5);
+    }
+
+    @Test
+    void piecesBorrowNoScratch() {
+        object.installAsync(asyncClient);
+        RangeRequest request = largeRequest(0, ByteBuffer.allocate(LARGE_LENGTH + 100));
+
+        try (MockedStatic<ByteBufferPool> pool = mockStatic(ByteBufferPool.class, CALLS_REAL_METHODS)) {
+            BatchReadResult result = readerOfFourPieces().readRanges(List.of(request));
+
+            assertThat(result.fetches()).isEqualTo(4);
+            pool.verify(() -> ByteBufferPool.heapBuffer(anyInt()), never());
+        }
+    }
+
+    // the four pieces are in flight: the first one is read, the second one fails, and the others are read after it
+    @Test
+    void failedPieceLeavesThePosition() {
+        object.holdingAsyncResponses().installAsync(asyncClient);
+        S3RangeReader splitting = readerOfFourPieces();
+        RangeRequest request = largeRequest(0, ByteBuffer.allocate(LARGE_LENGTH + 100));
+        ExecutorService caller = Executors.newSingleThreadExecutor();
+        try {
+            Future<BatchReadResult> batch = caller.submit(() -> splitting.readRanges(List.of(request)));
+            await().atMost(Duration.ofSeconds(5)).until(() -> object.heldResponses() == 4);
+
+            object.releaseOne();
+            object.failOne(
+                    S3Exception.builder().statusCode(403).message("Forbidden").build());
+            object.releaseAll();
+
+            assertThatThrownBy(() -> batch.get(5, TimeUnit.SECONDS)).hasCauseInstanceOf(AccessDeniedException.class);
+            assertThat(request.target().position()).isEqualTo(TARGET_POSITION);
+        } finally {
+            caller.shutdownNow();
+        }
+    }
+
+    // the last GET ends on a thread of the client, and an Error thrown there would leave the call waiting
+    @Test
+    void errorCountingAPieceEndsTheCall() {
+        OutOfMemoryError heapExhausted = new OutOfMemoryError("Java heap space");
+        object.holdingAsyncResponses().installAsync(asyncClient);
+        S3RangeReader splitting = readerOfFourPieces();
+        RangeRequest request = largeRequest(0, ByteBuffer.allocate(LARGE_LENGTH + 100));
+        ExecutorService caller = Executors.newSingleThreadExecutor();
+        try {
+            Future<BatchReadResult> batch =
+                    caller.submit(() -> readWithFailingCounts(splitting, request, heapExhausted));
+            await().atMost(Duration.ofSeconds(5)).until(() -> object.heldResponses() == 4);
+
+            object.releaseAll();
+
+            assertThatThrownBy(() -> batch.get(5, TimeUnit.SECONDS))
+                    .isInstanceOf(ExecutionException.class)
+                    .cause()
+                    .isSameAs(heapExhausted);
+        } finally {
+            caller.shutdownNow();
+        }
+    }
+
+    /** Reads on the calling thread, because a static mock counts for its own thread only. */
+    private static BatchReadResult readWithFailingCounts(S3RangeReader reader, RangeRequest request, Error failure) {
+        BatchCounts failing = mock(BatchCounts.class);
+        doThrow(failure).when(failing).add(any(), anyInt());
+        try (MockedStatic<BatchCounts> counts = mockStatic(BatchCounts.class)) {
+            counts.when(() -> BatchCounts.of(any())).thenReturn(failing);
+            return reader.readRanges(List.of(request));
+        }
     }
 
     @Test
@@ -555,6 +681,21 @@ class S3RangeReaderBatchTest {
         assertThat(contents(requests.get(1).target(), 0, 100)).containsOnly((byte) 0);
     }
 
+    /** Same for a piece of a large request: the body of the retry must not reach the target of the request. */
+    @Test
+    void aPieceTimingOutWritesNothing() {
+        TimedOutCall call = new TimedOutCall(asyncClient);
+        S3RangeReader splitting = readerOfFourPieces();
+        ByteBuffer target = ByteBuffer.allocate(LARGE_LENGTH + 100);
+        List<RangeRequest> requests = List.of(largeRequest(0, target));
+
+        assertThatThrownBy(() -> splitting.readRanges(requests)).isInstanceOf(StorageException.class);
+        call.startTheScheduledRetry(10_000);
+
+        assertThat(call.bytesWrittenByTheRetry()).isZero();
+        assertThat(contents(target, 0, target.capacity())).containsOnly((byte) 0);
+    }
+
     /** Same again: the body of the retry must not reach the scratch of overlapping requests, back in the pool. */
     @Test
     void aScatteredFetchTimingOutWritesNothing() {
@@ -570,6 +711,17 @@ class S3RangeReaderBatchTest {
     private S3RangeReader readerBoundedTo(int maxInFlightFetches) {
         BatchSettings noMerging = new BatchSettings(-1, CoalescingPolicy.DEFAULT_MAX_FETCH_BYTES, maxInFlightFetches);
         return new S3RangeReader(asyncClient, new S3Reference(null, BUCKET, KEY, null), false, noMerging);
+    }
+
+    /** A reader cutting {@link #largeRequest} into four pieces, all of them in flight at once. */
+    private S3RangeReader readerOfFourPieces() {
+        BatchSettings fourPieces = new BatchSettings(0, 16_000, OptionalInt.of(4), 5_000);
+        return new S3RangeReader(asyncClient, new S3Reference(null, BUCKET, KEY, null), false, fourPieces);
+    }
+
+    /** A request of {@link #LARGE_LENGTH} bytes, into {@code target} at {@link #TARGET_POSITION}. */
+    private static RangeRequest largeRequest(long offset, ByteBuffer target) {
+        return RangeRequest.of(offset, LARGE_LENGTH, target.position(TARGET_POSITION));
     }
 
     /** One fetch per range: the ranges sit farther apart than any gap a merging policy would bridge. */

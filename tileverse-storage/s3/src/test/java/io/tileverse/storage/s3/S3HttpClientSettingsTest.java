@@ -13,6 +13,7 @@ import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import io.tileverse.storage.spi.ProcessSettings;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;

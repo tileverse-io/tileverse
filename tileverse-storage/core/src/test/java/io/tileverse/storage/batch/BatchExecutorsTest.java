@@ -7,6 +7,7 @@ package io.tileverse.storage.batch;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assumptions.assumeThat;
 
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
@@ -73,6 +74,27 @@ class BatchExecutorsTest {
     void invalidConfigurationIsRejected() {
         assertThatThrownBy(() -> BatchExecutors.create("fibers", 2)).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> BatchExecutors.create("pool", 0)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void parallelismOfAPlatformPool() {
+        Executor executor = BatchExecutors.create("pool", 4);
+        try {
+            assertThat(BatchExecutors.parallelismOf(executor)).isEqualTo(4);
+        } finally {
+            ((ExecutorService) executor).shutdownNow();
+        }
+    }
+
+    @Test
+    void virtualThreadsAreUnbounded() {
+        assumeThat(Runtime.version().feature()).isGreaterThanOrEqualTo(21);
+        Executor executor = BatchExecutors.create("virtual", 4);
+        try {
+            assertThat(BatchExecutors.parallelismOf(executor)).isEqualTo(Integer.MAX_VALUE);
+        } finally {
+            ((ExecutorService) executor).shutdownNow();
+        }
     }
 
     @Test

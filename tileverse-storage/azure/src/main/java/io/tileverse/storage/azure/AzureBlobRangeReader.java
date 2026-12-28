@@ -46,7 +46,7 @@ import reactor.core.publisher.Mono;
  *
  * <p>Batched reads merge nearby ranges and run fetches concurrently on the shared batch executor under the
  * {@link BatchSettings} of the Storage the reader was opened from; worst-case amplification is the requested bytes plus
- * the merged gaps.
+ * the merged gaps. A request longer than the fetch cap may be read in parallel pieces.
  *
  * <p>Range bodies stream straight into the caller's buffer, heap or direct, through the SDK's download stream; no read
  * holds a full-size heap copy of the response. A fetch joining requests in ascending order without overlap streams into
@@ -234,6 +234,11 @@ class AzureBlobRangeReader extends AbstractRangeReader implements RangeReader {
     @Override
     protected int maxConcurrentFetches() {
         return batchSettings.concurrencyCap();
+    }
+
+    @Override
+    protected int minPieceBytes() {
+        return batchSettings.minPieceBytes();
     }
 
     @Override

@@ -21,19 +21,37 @@ import java.util.List;
  * repeated requests reads into scratch and {@link #scatter(ByteBuffer, int, List, int[]) scatters} the bytes into its
  * targets.
  *
+ * <p>A large request may be cut into several fetches. Each of them is a {@link #isPiece() piece} of the request, and
+ * holds nothing else.
+ *
  * @param range the contiguous byte range to fetch downstream
  * @param slices where the fetched bytes land, one entry per satisfied request
  */
 public record PlannedFetch(ByteRange range, List<Slice> slices) {
 
     /**
-     * Maps one request onto its position inside a fetch.
+     * Maps one request, or one piece of a request, onto its position inside a fetch.
      *
      * @param requestIndex index of the satisfied request in the original batch
-     * @param offsetInFetch offset of the request's first byte relative to the fetch start
-     * @param length the request's length in bytes
+     * @param offsetInFetch offset of the slice's first byte relative to the fetch start
+     * @param length the slice's length in bytes
+     * @param offsetInRequest offset of the slice's first byte relative to the request start; 0 for a whole request
+     * @param piece whether other fetches read the rest of the request. The first piece starts at offset 0 too, and only
+     *     this mark tells it from a whole request
      */
-    public record Slice(int requestIndex, int offsetInFetch, int length) {}
+    public record Slice(int requestIndex, int offsetInFetch, int length, int offsetInRequest, boolean piece) {
+
+        /**
+         * Maps a whole request onto its position inside a fetch.
+         *
+         * @param requestIndex index of the satisfied request in the original batch
+         * @param offsetInFetch offset of the request's first byte relative to the fetch start
+         * @param length the request's length in bytes
+         */
+        public Slice(int requestIndex, int offsetInFetch, int length) {
+            this(requestIndex, offsetInFetch, length, 0, false);
+        }
+    }
 
     /**
      * Validates and defensively copies the slice list.
@@ -49,16 +67,26 @@ public record PlannedFetch(ByteRange range, List<Slice> slices) {
     }
 
     /**
-     * Returns whether this fetch can read straight into its single requester's target.
+     * Returns whether this fetch can read straight into its single requester's target. A piece of a request cannot,
+     * because the pieces of a request share its target.
      *
-     * @return true when the only slice covers the whole fetch range
+     * @return true when the only slice is a whole request and covers the whole fetch range
      */
     public boolean isDirect() {
-        if (slices.size() != 1) {
+        if (slices.size() != 1 || isPiece()) {
             return false;
         }
         Slice only = slices.get(0);
         return only.offsetInFetch() == 0 && only.length() == range.length();
+    }
+
+    /**
+     * Returns whether this fetch reads one piece of a large request. The other pieces are fetches of their own.
+     *
+     * @return true when the only slice is a piece
+     */
+    public boolean isPiece() {
+        return slices.size() == 1 && slices.get(0).piece();
     }
 
     /**

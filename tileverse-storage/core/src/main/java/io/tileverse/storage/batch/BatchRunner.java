@@ -27,6 +27,9 @@ import java.util.function.Supplier;
  * Only a fetch of overlapping or repeated requests reads into pooled heap scratch and {@link PlannedFetch#scatter
  * scatters}. Up to {@code maxConcurrentFetches} fetches run at once.
  *
+ * <p>A piece of a large request lands straight at its place in the target of the request. The position of that target
+ * moves once, when all the fetches of the batch have ended. It does not move if one of them failed.
+ *
  * <p>The calling thread always works; a plan needing {@code n} workers borrows {@code n - 1} executor threads. A
  * single-fetch plan, or a cap of 1, never resolves the executor supplier. The first failure wins: no new fetch starts
  * once one failed, fetches already in flight drain (blocking I/O is not cancellable), and the recorded failure is
@@ -44,7 +47,7 @@ public final class BatchRunner {
      * Runs every fetch of a plan and returns the per-request byte counts with the cost of the plan.
      *
      * @param requests the validated batch; targets are written at their current positions
-     * @param fetches the plan from {@link BatchPlanner#plan}
+     * @param fetches the fetches planned by {@link BatchPlanner}
      * @param reader reads one fetch, normally a {@code readRange} method reference
      * @param maxConcurrentFetches how many fetches may run at once, at least 1
      * @param executor supplies the executor for extra workers, resolved only when parallelism is used
@@ -57,20 +60,21 @@ public final class BatchRunner {
             FetchReader reader,
             int maxConcurrentFetches,
             Supplier<Executor> executor) {
-        int[] counts = new int[requests.size()];
+        BatchCounts counts = BatchCounts.of(requests);
         long transferred = runFetches(requests, fetches, reader, maxConcurrentFetches, executor, counts);
-        return BatchReadResult.of(requests, counts, fetches.size(), transferred, 0);
+        return BatchReadResult.of(requests, counts.settle(), fetches.size(), transferred, 0);
     }
 
     /**
-     * Runs some of the fetches of a larger batch, for a backend reading the others in its own way.
+     * Runs some of the fetches of a larger batch, for a backend reading the others in its own way. The caller settles
+     * the counts when the others have ended too.
      *
      * @param requests the whole validated batch; the targets of the fetches are written at their current positions
      * @param fetches the fetches to run
      * @param reader reads one fetch, normally a {@code readRange} method reference
      * @param maxConcurrentFetches how many fetches may run at once, at least 1
      * @param executor supplies the executor for extra workers, resolved only when parallelism is used
-     * @param counts the bytes read per request of the batch, written for the requests of the fetches only
+     * @param counts the counts of the whole batch, changed for the requests of the fetches only
      * @return the bytes read by the fetches
      */
     public static long runFetches(
@@ -79,7 +83,7 @@ public final class BatchRunner {
             FetchReader reader,
             int maxConcurrentFetches,
             Supplier<Executor> executor,
-            int[] counts) {
+            BatchCounts counts) {
         long[] transferredPerFetch = new long[fetches.size()];
         runConcurrently(
                 fetches.size(),
@@ -187,9 +191,20 @@ public final class BatchRunner {
     }
 
     /** Runs one fetch, records its slices' counts and returns how many bytes the fetch read. */
-    private static int runFetch(PlannedFetch fetch, List<RangeRequest> requests, FetchReader reader, int[] counts) {
+    private static int runFetch(
+            PlannedFetch fetch, List<RangeRequest> requests, FetchReader reader, BatchCounts counts) {
+        int read = readIntoTargets(fetch, requests, reader, counts.perRequest());
+        counts.add(fetch, read);
+        return read;
+    }
+
+    private static int readIntoTargets(
+            PlannedFetch fetch, List<RangeRequest> requests, FetchReader reader, int[] counts) {
         if (fetch.isDirect()) {
             return runDirectFetch(fetch, requests, reader, counts);
+        }
+        if (fetch.isPiece()) {
+            return runPiece(fetch, requests, reader);
         }
         if (fetch.hasDisjointSlices()) {
             return runJoinedFetch(fetch, requests, reader, counts);
@@ -203,6 +218,16 @@ public final class BatchRunner {
         int read = reader.read(fetch.range(), requests.get(only.requestIndex()).target());
         counts[only.requestIndex()] = read;
         return read;
+    }
+
+    /**
+     * Reads a piece of a large request through a view of the target, at the place of the piece. The position of the
+     * target itself does not move: the other pieces need it.
+     */
+    private static int runPiece(PlannedFetch fetch, List<RangeRequest> requests, FetchReader reader) {
+        FetchTargets targets = FetchTargets.of(fetch, requests);
+        ByteBuffer view = targets.regions().get(0).view();
+        return reader.read(fetch.range(), view);
     }
 
     /** Reads the requests' bytes straight into their targets, then settles the counts and positions. */
@@ -228,10 +253,15 @@ public final class BatchRunner {
     /**
      * A worker submitted to the executor. Either the executor starts it or the calling thread retires it, whichever
      * comes first. A started helper is awaited because it may still be writing a caller target.
+     *
+     * <p>A busy executor may keep a retired helper queued long after the batch. The helper drops its worker, because
+     * the worker holds the targets of the batch.
      */
     private static final class Helper implements Runnable {
 
-        private final Runnable worker;
+        /** Null once retired. Only the thread claiming this helper may use it. */
+        private Runnable worker;
+
         private final AtomicBoolean claimed = new AtomicBoolean();
         private final CompletableFuture<Void> finished = new CompletableFuture<>();
 
@@ -254,7 +284,9 @@ public final class BatchRunner {
         /** Retires this helper if the executor has not started it, otherwise waits until it finishes. */
         void retireOrAwait() {
             boolean retired = claimed.compareAndSet(false, true);
-            if (!retired) {
+            if (retired) {
+                worker = null;
+            } else {
                 finished.join();
             }
         }

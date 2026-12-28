@@ -43,6 +43,22 @@ class BatchProviderHelperTest {
     }
 
     @Test
+    void shortestPieceFollowsTheBackend() {
+        StorageConfig unset = new StorageConfig(BASE);
+        StorageConfig set = new StorageConfig(BASE)
+                .setParameter(BatchProviderHelper.BATCH_MAX_GAP, 100)
+                .setParameter(BatchProviderHelper.BATCH_MAX_FETCH, 2048)
+                .setParameter(BatchProviderHelper.BATCH_MAX_IN_FLIGHT_FETCHES, 2);
+
+        assertThat(List.of(unset, set)).allSatisfy(config -> {
+            assertThat(BatchProviderHelper.objectStoreSettings(config).minPieceBytes())
+                    .isEqualTo(BatchSettings.OBJECT_STORE_MIN_PIECE_BYTES);
+            assertThat(BatchProviderHelper.httpSettings(config).minPieceBytes())
+                    .isEqualTo(BatchSettings.HTTP_MIN_PIECE_BYTES);
+        });
+    }
+
+    @Test
     void stringValuesFromPropertiesConvert() {
         StorageConfig config = new StorageConfig(BASE)
                 .setParameter(BatchProviderHelper.BATCH_MAX_GAP.key(), "-1")

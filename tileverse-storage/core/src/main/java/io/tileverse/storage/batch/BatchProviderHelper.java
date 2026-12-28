@@ -40,13 +40,17 @@ public final class BatchProviderHelper {
             .group(GROUP_BATCH)
             .build();
 
-    /** Upper bound on one merged fetch. Key {@code storage.batch.max-fetch}. */
+    /**
+     * Upper bound on one merged fetch, and the length above which a single range may be read in parallel pieces. Key
+     * {@code storage.batch.max-fetch}.
+     */
     public static final StorageParameter<Integer> BATCH_MAX_FETCH = StorageParameter.builder()
             .key("storage.batch.max-fetch")
             .title("Largest merged fetch")
             .description("""
                     Upper bound, in bytes, on a single merged fetch. Ranges whose merged extent would exceed it are \
-                    fetched separately. Bounds the heap scratch borrowed by a fetch of overlapping or repeated \
+                    fetched separately. A longer single range may be read in parallel pieces of at least 8 MiB, or \
+                    16 MiB over HTTP. Bounds the heap scratch borrowed by a fetch of overlapping or repeated \
                     ranges; other merged fetches land straight in their targets. Default 32 MiB.
                     """)
             .type(Integer.class)
@@ -120,6 +124,6 @@ public final class BatchProviderHelper {
         OptionalInt maxInFlight = config.getParameter(BATCH_MAX_IN_FLIGHT_FETCHES)
                 .map(OptionalInt::of)
                 .orElse(defaults.maxInFlightFetches());
-        return new BatchSettings(maxGap, maxFetch, maxInFlight);
+        return new BatchSettings(maxGap, maxFetch, maxInFlight, defaults.minPieceBytes());
     }
 }

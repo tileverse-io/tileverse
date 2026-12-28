@@ -24,6 +24,7 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.OptionalInt;
 import java.util.Random;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -191,6 +192,25 @@ class S3RangeReaderAsyncBatchIT {
         assertThat(result.bytesRequested()).isEqualTo(200);
         assertThat(result.bytesTransferred()).isEqualTo(200 + gap);
         assertThat(result.bytesFromCache()).isZero();
+    }
+
+    // the end of the object falls inside the third of four pieces
+    @Test
+    void splitRequestLandsWhole() throws IOException {
+        InFlightCounter counter = new InFlightCounter(asyncClient);
+        BatchSettings fourPieces = new BatchSettings(0, 16 * 1024, OptionalInt.of(4), 8 * 1024);
+        int available = 30 * 1024;
+        int offset = OBJECT_SIZE - available;
+        ByteBuffer target = ByteBuffer.allocateDirect(60 * 1024).position(7);
+        List<RangeRequest> requests = List.of(RangeRequest.of(offset, 50 * 1024, target));
+
+        BatchReadResult result = read(counter.client(), fourPieces, requests);
+
+        assertThat(counts(result)).containsExactly(available);
+        assertThat(result.fetches()).isEqualTo(4);
+        assertThat(counter.total()).as("one request per piece").isEqualTo(4);
+        assertThat(target.position()).isEqualTo(7 + available);
+        assertThat(target.slice(7, available)).isEqualTo(ByteBuffer.wrap(object, offset, available));
     }
 
     private BatchReadResult readFarApartRanges(S3AsyncClient asyncClient, BatchSettings settings) throws IOException {

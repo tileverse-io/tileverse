@@ -12,12 +12,19 @@ import com.azure.storage.blob.BlobContainerClient;
 import com.azure.storage.blob.BlobServiceClient;
 import com.azure.storage.blob.BlobServiceClientBuilder;
 import com.azure.storage.common.StorageSharedKeyCredential;
+import io.tileverse.io.ByteRange;
+import io.tileverse.storage.BatchReadResult;
 import io.tileverse.storage.RangeReader;
+import io.tileverse.storage.RangeRequest;
+import io.tileverse.storage.batch.BatchSettings;
 import io.tileverse.storage.it.AbstractRangeReaderIT;
 import io.tileverse.storage.it.TestUtil;
 import java.io.IOException;
 import java.net.URI;
+import java.nio.ByteBuffer;
 import java.nio.file.Path;
+import java.util.List;
+import java.util.OptionalInt;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -115,6 +122,26 @@ class AzureBlobRangeReaderIT extends AbstractRangeReaderIT {
             assertThat(reader)
                     .as("Should create reader with account credentials")
                     .isNotNull();
+        }
+    }
+
+    // the end of the object falls inside the third of four pieces
+    @Test
+    void splitRequestLandsWhole() {
+        BatchSettings fourPieces = new BatchSettings(0, 16 * 1024, OptionalInt.of(4), 8 * 1024);
+        ByteRange range = ByteRange.of(TEST_FILE_SIZE - 30 * 1024L, 50 * 1024);
+        ByteBuffer target = ByteBuffer.allocateDirect(60 * 1024).position(7);
+        List<RangeRequest> requests = List.of(RangeRequest.of(range, target));
+        BlobClient blobClient = containerClient.getBlobClient(BLOB_NAME);
+
+        try (AzureBlobRangeReader reader = new AzureBlobRangeReader(blobClient, fourPieces)) {
+            BatchReadResult result = reader.readRanges(requests);
+
+            assertThat(result.bytesRead(0)).isEqualTo(30 * 1024);
+            assertThat(result.fetches()).isEqualTo(4);
+            assertThat(target.position()).isEqualTo(7 + 30 * 1024);
+            ByteBuffer expected = reader.readRange(range).flip();
+            assertThat(target.slice(7, 30 * 1024)).isEqualTo(expected);
         }
     }
 }

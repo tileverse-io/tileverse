@@ -5,6 +5,8 @@
  */
 package io.tileverse.storage.gcs;
 
+import static org.assertj.core.api.Assertions.assertThat;
+
 import com.google.auth.Credentials;
 import com.google.cloud.storage.BlobId;
 import com.google.cloud.storage.BlobInfo;
@@ -12,16 +14,24 @@ import com.google.cloud.storage.BucketInfo;
 import com.google.cloud.storage.Storage;
 import com.google.cloud.storage.StorageOptions;
 import io.aiven.testcontainers.fakegcsserver.FakeGcsServerContainer;
+import io.tileverse.io.ByteRange;
+import io.tileverse.storage.BatchReadResult;
 import io.tileverse.storage.RangeReader;
+import io.tileverse.storage.RangeRequest;
+import io.tileverse.storage.batch.BatchSettings;
 import io.tileverse.storage.it.AbstractRangeReaderIT;
 import io.tileverse.storage.it.TestUtil;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.OptionalInt;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
 /**
@@ -31,7 +41,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
  * bucket using the Google Cloud Storage API against a local emulator container.
  */
 @Testcontainers(disabledWithoutDocker = true)
-public class GoogleCloudStorageRangeReaderIT extends AbstractRangeReaderIT {
+class GoogleCloudStorageRangeReaderIT extends AbstractRangeReaderIT {
 
     private static final String BUCKET_NAME = "test-bucket";
     private static final String OBJECT_NAME = "test.bin";
@@ -122,6 +132,26 @@ public class GoogleCloudStorageRangeReaderIT extends AbstractRangeReaderIT {
                 e.addSuppressed(suppressed);
             }
             throw e;
+        }
+    }
+
+    // the end of the object falls inside the third of four pieces
+    @Test
+    void splitRequestLandsWhole() {
+        BatchSettings fourPieces = new BatchSettings(0, 16 * 1024, OptionalInt.of(4), 8 * 1024);
+        ByteRange range = ByteRange.of(TEST_FILE_SIZE - 30 * 1024L, 50 * 1024);
+        ByteBuffer target = ByteBuffer.allocateDirect(60 * 1024).position(7);
+        List<RangeRequest> requests = List.of(RangeRequest.of(range, target));
+
+        try (GoogleCloudStorageRangeReader reader = new GoogleCloudStorageRangeReader(
+                storage, gcsEmulator.url(), BUCKET_NAME, OBJECT_NAME, Optional.empty(), fourPieces)) {
+            BatchReadResult result = reader.readRanges(requests);
+
+            assertThat(result.bytesRead(0)).isEqualTo(30 * 1024);
+            assertThat(result.fetches()).isEqualTo(4);
+            assertThat(target.position()).isEqualTo(7 + 30 * 1024);
+            ByteBuffer expected = reader.readRange(range).flip();
+            assertThat(target.slice(7, 30 * 1024)).isEqualTo(expected);
         }
     }
 }

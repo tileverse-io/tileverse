@@ -27,6 +27,7 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.time.Duration;
 import java.util.Map;
+import java.util.OptionalInt;
 import java.util.Properties;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -68,7 +69,8 @@ class HttpStorageProviderTest {
         HttpStorage storage = (HttpStorage) provider.createStorage(createConfig(props));
 
         try (HttpRangeReader reader = (HttpRangeReader) storage.openRangeReader("data.bin")) {
-            assertThat(reader.batchSettings()).isEqualTo(new BatchSettings(100, 2048, 2));
+            assertThat(reader.batchSettings())
+                    .isEqualTo(new BatchSettings(100, 2048, OptionalInt.of(2), BatchSettings.HTTP_MIN_PIECE_BYTES));
         }
     }
 
@@ -78,6 +80,7 @@ class HttpStorageProviderTest {
 
         try (HttpRangeReader reader = (HttpRangeReader) storage.openRangeReader("data.bin")) {
             assertThat(reader.batchSettings()).isEqualTo(BatchSettings.httpDefaults());
+            assertThat(reader.minPieceBytes()).isEqualTo(BatchSettings.HTTP_MIN_PIECE_BYTES);
         }
     }
 

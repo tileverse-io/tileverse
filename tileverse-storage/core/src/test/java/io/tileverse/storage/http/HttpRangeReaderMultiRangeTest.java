@@ -92,6 +92,15 @@ class HttpRangeReaderMultiRangeTest {
     private static final String FIRST_GROUP = "bytes=0-99,5000-6499";
     private static final String SECOND_GROUP = "bytes=5500-6999,600000-600099";
 
+    /** Four slots, and pieces of at least 1000 bytes for the requests longer than that. */
+    private static final BatchSettings SMALL_PIECES = new BatchSettings(0, 1_000, OptionalInt.of(4), 1_000);
+
+    /** Under {@link #SMALL_PIECES} the second range is read in three pieces, and the first one fits in a group. */
+    private static final long[][] SMALL_AND_LARGE = {{0, 100}, {10_000, 4_000}};
+
+    private static final String SMALL_AND_FIRST_PIECE = "bytes=0-99,10000-11332";
+    private static final int TARGET_POSITION = 7;
+
     private final HoldUntilReleased holdUntilReleased = new HoldUntilReleased();
 
     // Loopback only: a wildcard socket may share its port with an IPv4 listener of another process, and that
@@ -176,10 +185,14 @@ class HttpRangeReaderMultiRangeTest {
     }
 
     private static void assertContents(List<RangeRequest> requests, int[] counts) {
+        assertContents(requests, counts, FILE_SIZE);
+    }
+
+    private static void assertContents(List<RangeRequest> requests, int[] counts, long objectSize) {
         for (int i = 0; i < requests.size(); i++) {
             RangeRequest request = requests.get(i);
             long offset = request.range().offset();
-            int expected = (int) Math.max(0, Math.min(request.range().length(), FILE_SIZE - offset));
+            int expected = (int) Math.max(0, Math.min(request.range().length(), objectSize - offset));
             assertThat(counts[i]).as("bytes for entry " + i).isEqualTo(expected);
             ByteBuffer target = request.target().duplicate().flip();
             assertThat(target.remaining()).as("entry " + i).isEqualTo(expected);
@@ -1041,7 +1054,8 @@ class HttpRangeReaderMultiRangeTest {
         wm.stubFor(get(urlEqualTo(TEST_PATH))
                 .withHeader("Range", matching(MULTI_RANGE))
                 .willReturn(wholeObject()));
-        BatchSettings unsetWithoutGaps = new BatchSettings(0, 1_000, OptionalInt.empty());
+        BatchSettings unsetWithoutGaps =
+                new BatchSettings(0, 1_000, OptionalInt.empty(), BatchSettings.HTTP_MIN_PIECE_BYTES);
 
         try (HttpRangeReader unset = readerWith(unsetWithoutGaps)) {
             assertReads(unset, ranges);
@@ -1267,6 +1281,240 @@ class HttpRangeReaderMultiRangeTest {
         wm.verify(0, getRequestedFor(urlEqualTo(TEST_PATH)).withHeader("Range", equalTo("bytes=0-29")));
     }
 
+    @Test
+    void largeRequestIsReadInPieces() {
+        stubPieces(0, 4_000, 4);
+        List<RangeRequest> requests = batchOf(new long[][] {{0, 4_000}});
+
+        BatchReadResult result = readWith(SMALL_PIECES, requests);
+
+        assertContents(requests, counts(result));
+        assertThat(result.fetches()).as("one per piece").isEqualTo(4);
+        assertThat(result.bytesTransferred()).isEqualTo(4_000);
+        verifyMultiRangeGets(0, TEST_PATH);
+        wm.verify(4, getRequestedFor(urlEqualTo(TEST_PATH)));
+    }
+
+    // 3000 bytes over 2 slots: a group closes at 1500 bytes
+    @Test
+    void groupsCloseByBytes() throws IOException {
+        long[][] firstGroup = {{0, 500}, {10_000, 500}, {20_000, 500}};
+        long[][] secondGroup = {{30_000, 500}, {40_000, 500}, {50_000, 500}};
+        stubMultiRangeGet(firstGroup, firstGroup);
+        stubMultiRangeGet(secondGroup, secondGroup);
+        BatchSettings twoSlots = new BatchSettings(0, 1_000, OptionalInt.of(2), 1_000);
+        List<RangeRequest> requests = new ArrayList<>(batchOf(firstGroup));
+        requests.addAll(batchOf(secondGroup));
+
+        BatchReadResult result = readWith(twoSlots, requests);
+
+        assertContents(requests, counts(result));
+        assertThat(result.fetches()).isEqualTo(2);
+        wm.verify(2, getRequestedFor(urlEqualTo(TEST_PATH)));
+    }
+
+    @Test
+    void smallBatchStaysOneGet() throws IOException {
+        long objectSize = 30_000_000;
+        long[][] tiles = new long[100][];
+        for (int i = 0; i < tiles.length; i++) {
+            tiles[i] = new long[] {i * 300_000L, 1_024};
+        }
+        byte[] body = multipartBody(tiles, String.valueOf(objectSize));
+        wm.stubFor(get(urlEqualTo(TEST_PATH))
+                .withHeader("Range", matching(MULTI_RANGE))
+                .willReturn(multipartResponse(body)));
+        List<RangeRequest> requests = batchOf(tiles);
+
+        BatchReadResult result = readWith(BatchSettings.httpDefaults(), requests);
+
+        assertContents(requests, counts(result), objectSize);
+        assertThat(result.fetches()).isEqualTo(1);
+        wm.verify(1, getRequestedFor(urlEqualTo(TEST_PATH)));
+    }
+
+    static Stream<Arguments> largeTargets() {
+        return Stream.of(
+                Arguments.argumentSet("heap", ByteBuffer.allocate(4_010)),
+                Arguments.argumentSet("direct", ByteBuffer.allocateDirect(4_010)));
+    }
+
+    @ParameterizedTest
+    @MethodSource("largeTargets")
+    void aPieceTravelsWithSmallFetches(ByteBuffer largeTarget) throws IOException {
+        long[][] smallAndFirstPiece = {{0, 100}, {10_000, 1_333}};
+        stubRangeGet(TEST_PATH, SMALL_AND_FIRST_PIECE, multipartResponse(multipartBody(smallAndFirstPiece)));
+        stubSingleRangeGet(11_333, 1_333);
+        stubSingleRangeGet(12_666, 1_334);
+        largeTarget.position(TARGET_POSITION);
+        RangeRequest small = RangeRequest.of(0, 100, ByteBuffer.allocate(100));
+        RangeRequest large = RangeRequest.of(10_000, 4_000, largeTarget);
+
+        BatchReadResult result = readWith(SMALL_PIECES, List.of(small, large));
+
+        assertThat(counts(result)).containsExactly(100, 4_000);
+        assertThat(largeTarget.position()).isEqualTo(TARGET_POSITION + 4_000);
+        byte[] landed = new byte[4_000];
+        largeTarget.position(TARGET_POSITION).get(landed);
+        assertThat(landed).isEqualTo(slice(10_000, 4_000));
+        assertThat(result.fetches()).isEqualTo(3);
+        wm.verify(3, getRequestedFor(urlEqualTo(TEST_PATH)));
+    }
+
+    // the first piece ends with the object, and the other two start past its end
+    @Test
+    void groupedPieceEndsWithTheObject() throws IOException {
+        long[][] smallAndLastBytes = {{0, 100}, {999_000, 1_000}};
+        stubRangeGet(TEST_PATH, "bytes=0-99,999000-1000332", multipartResponse(multipartBody(smallAndLastBytes)));
+        stubUnsatisfiableSingleRangeGet(1_000_333, 1_333);
+        stubUnsatisfiableSingleRangeGet(1_001_666, 1_334);
+        List<RangeRequest> requests = batchOf(new long[][] {{0, 100}, {999_000, 4_000}});
+
+        BatchReadResult result = readWith(SMALL_PIECES, requests);
+
+        assertContents(requests, counts(result));
+        assertThat(result.fetches()).isEqualTo(3);
+    }
+
+    /** Each row names the parts of an answer without the whole first piece of {@link #SMALL_AND_LARGE}. */
+    static Stream<Arguments> answersWithoutThePiece() {
+        return Stream.of(
+                Arguments.argumentSet("left out", (Object) new long[][] {{0, 100}}),
+                Arguments.argumentSet("cut short", (Object) new long[][] {{0, 100}, {10_000, 500}}));
+    }
+
+    @ParameterizedTest
+    @MethodSource("answersWithoutThePiece")
+    void unansweredPieceGetsItsOwnGet(long[][] parts) throws IOException {
+        stubRangeGet(TEST_PATH, SMALL_AND_FIRST_PIECE, multipartResponse(multipartBody(parts)));
+        stubPieces(10_000, 4_000, 3);
+        List<RangeRequest> requests = batchOf(SMALL_AND_LARGE);
+
+        BatchReadResult result = readWith(SMALL_PIECES, requests);
+
+        assertContents(requests, counts(result));
+        assertThat(result.fetches()).as("the group and the three pieces").isEqualTo(4);
+        wm.verify(4, getRequestedFor(urlEqualTo(TEST_PATH)));
+    }
+
+    @Test
+    void refusalReadsNoPieceTwice() {
+        stubRangeGet(TEST_PATH, SMALL_AND_FIRST_PIECE, wholeObject());
+        stubSingleRangeGet(0, 100);
+        stubPieces(10_000, 4_000, 3);
+        List<RangeRequest> requests = batchOf(SMALL_AND_LARGE);
+
+        BatchReadResult result = readWith(SMALL_PIECES, requests);
+
+        assertContents(requests, counts(result));
+        assertThat(result.fetches())
+                .as("the refused GET, the small range and the three pieces")
+                .isEqualTo(5);
+        assertThat(result.bytesTransferred()).as("nothing is read twice").isEqualTo(4_100);
+        wm.verify(5, getRequestedFor(urlEqualTo(TEST_PATH)));
+    }
+
+    /**
+     * Each row names a batch with a piece overlapping another fetch, and the number of GETs of each range. No group may
+     * hold both of the overlapping fetches.
+     */
+    static Stream<Arguments> overlappingPieces() {
+        return Stream.of(
+                Arguments.argumentSet("two large ranges", new long[][] {{0, 4_000}, {1_000, 4_000}}, new int[] {2, 2}),
+                Arguments.argumentSet(
+                        "a small range and a large one", new long[][] {{0, 900}, {500, 8_000}}, new int[] {1, 3}));
+    }
+
+    @ParameterizedTest
+    @MethodSource("overlappingPieces")
+    void overlappingPiecesTravelApart(long[][] ranges, int[] getsPerRange) {
+        for (int i = 0; i < ranges.length; i++) {
+            stubPieces(ranges[i][0], (int) ranges[i][1], getsPerRange[i]);
+        }
+        List<RangeRequest> requests = batchOf(ranges);
+
+        BatchReadResult result = readWith(SMALL_PIECES, requests);
+
+        assertContents(requests, counts(result));
+        assertThat(result.fetches()).isEqualTo(Arrays.stream(getsPerRange).sum());
+        verifyMultiRangeGets(0, TEST_PATH);
+    }
+
+    @Test
+    void splitsWithMergingDisabled() {
+        stubPieces(0, 4_000, 4);
+        BatchSettings noMerging = new BatchSettings(-1, 1_000, OptionalInt.of(4), 1_000);
+        List<RangeRequest> requests = batchOf(new long[][] {{0, 4_000}});
+
+        BatchReadResult result = readWith(noMerging, requests);
+
+        assertContents(requests, counts(result));
+        assertThat(result.fetches()).isEqualTo(4);
+        wm.verify(4, getRequestedFor(urlEqualTo(TEST_PATH)));
+    }
+
+    // 16 pieces instead of 8, whatever the number of processors of the machine
+    @Test
+    void knownRefusalRaisesThePieces() {
+        int parallelism = 16;
+        stubPieces(0, 3_200, parallelism);
+        URI uri = uriOf(TEST_PATH);
+        HttpOrigins.processWide().of(uri).multiRange().refused(uri, HttpClient.Version.HTTP_2);
+        BatchSettings unset = new BatchSettings(0, 1_000, OptionalInt.empty(), 100);
+        List<RangeRequest> requests = batchOf(new long[][] {{0, 3_200}});
+
+        BatchReadResult result;
+        try (MockedStatic<BatchExecutors> executors = mockStatic(BatchExecutors.class, CALLS_REAL_METHODS)) {
+            executors.when(BatchExecutors::parallelism).thenReturn(parallelism);
+            result = readWith(unset, requests);
+        }
+
+        assertContents(requests, counts(result));
+        assertThat(result.fetches()).isEqualTo(parallelism);
+    }
+
+    // the last piece starts past the end, and the server ignores its range
+    @Test
+    void piecesPastTheEndAnsweredWhole() {
+        int objectSize = 2_500;
+        stubRangeGet(TEST_PATH, "bytes=0-999", singleRange(0, 1_000, objectSize));
+        stubRangeGet(TEST_PATH, "bytes=1000-1999", singleRange(1_000, 1_000, objectSize));
+        stubRangeGet(TEST_PATH, "bytes=2000-2999", singleRange(2_000, 500, objectSize));
+        ResponseDefinitionBuilder whole = aResponse()
+                .withStatus(200)
+                .withHeader("Content-Length", String.valueOf(objectSize))
+                .withBody(slice(0, objectSize));
+        stubRangeGet(TEST_PATH, "bytes=3000-3999", whole);
+        List<RangeRequest> requests = batchOf(new long[][] {{0, 4_000}});
+
+        BatchReadResult result = readWith(SMALL_PIECES, requests);
+
+        assertThat(counts(result)).containsExactly(2_500);
+        assertContents(requests, counts(result), objectSize);
+        assertThat(result.fetches()).isEqualTo(4);
+    }
+
+    // the failure comes last: the other pieces have landed by then
+    @Test
+    void failedPieceLeavesThePosition() {
+        stubPieces(0, 4_000, 4);
+        stubRangeGet(TEST_PATH, "bytes=3000-3999", aResponse().withStatus(500).withFixedDelay(200));
+        ByteBuffer target = ByteBuffer.allocate(4_010).position(TARGET_POSITION);
+        List<RangeRequest> requests = List.of(RangeRequest.of(0, 4_000, target));
+
+        assertThatThrownBy(() -> readWith(SMALL_PIECES, requests))
+                .isInstanceOf(StorageException.class)
+                .hasMessageContaining("500");
+
+        assertThat(target.position()).isEqualTo(TARGET_POSITION);
+    }
+
+    private BatchReadResult readWith(BatchSettings settings, List<RangeRequest> requests) {
+        try (HttpRangeReader tuned = readerWith(settings)) {
+            return tuned.readRanges(requests);
+        }
+    }
+
     private static void assertReads(RangeReader reader, long[][] ranges) {
         List<RangeRequest> requests = batchOf(ranges);
         assertContents(requests, counts(reader.readRanges(requests)));
@@ -1285,11 +1533,15 @@ class HttpRangeReaderMultiRangeTest {
     }
 
     private static ResponseDefinitionBuilder singleRange(long offset, int length) {
+        return singleRange(offset, length, FILE_SIZE);
+    }
+
+    private static ResponseDefinitionBuilder singleRange(long offset, int length, int objectSize) {
         long last = offset + length - 1;
         return aResponse()
                 .withStatus(206)
                 .withHeader("Content-Type", "application/octet-stream")
-                .withHeader("Content-Range", "bytes " + offset + "-" + last + "/" + FILE_SIZE)
+                .withHeader("Content-Range", "bytes " + offset + "-" + last + "/" + objectSize)
                 .withBody(slice(offset, length));
     }
 
@@ -1310,6 +1562,15 @@ class HttpRangeReaderMultiRangeTest {
 
     private void stubSingleRangeGet(long offset, int length) {
         stubSingleRangeGet(TEST_PATH, offset, length);
+    }
+
+    /** Stubs one GET per piece of a range cut in {@code count} parts. Their lengths differ by one byte at most. */
+    private void stubPieces(long offset, int length, int count) {
+        for (int i = 0; i < count; i++) {
+            int start = i * length / count;
+            int end = (i + 1) * length / count;
+            stubSingleRangeGet(offset + start, end - start);
+        }
     }
 
     private void stubSingleRangeGet(String path, long offset, int length) {

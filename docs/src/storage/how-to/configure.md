@@ -187,10 +187,23 @@ The object-store and HTTP providers accept three parameters that tune how the re
 | Parameter | Description | Default |
 | :--- | :--- | :--- |
 | `storage.batch.max-gap` | Largest gap, in bytes, between two ranges of a batch fetched along with them as one request; negative disables merging | derived from the backend's connection profile: about 350 KB for object stores, 230 KB for HTTP |
-| `storage.batch.max-fetch` | Upper bound, in bytes, on one merged fetch | 32 MiB |
+| `storage.batch.max-fetch` | Upper bound, in bytes, on one merged fetch. A longer single range may be read in parallel pieces | 32 MiB |
 | `storage.batch.max-in-flight-fetches` | Fetches of one batch in flight at once; 0 removes the bound | 8, or up to 32 over HTTP/2 against a server refusing multi-range requests |
 
 The gap is a property of the deployment: measure it per latency and bandwidth profile with the `BatchReadResult` every `readRanges` call returns. Two stores on different endpoints can be tuned apart, since each `Storage` resolves the three values once when it is created.
+
+A piece of a long range holds at least 8 MiB, or 16 MiB over HTTP. The number of pieces follows `storage.batch.max-in-flight-fetches`: with 1, the batch reads one fetch at a time and cuts no range. [Batched reads](../explanation/internals.md#batched-reads) explains the rule.
+
+With the `pool` executor, the default before Java 24, the pieces read over HTTP, Azure and Google Cloud Storage run on the threads of one pool, shared by the process. If the large reads at once outnumber the threads, a read may find no free thread. The calling thread then reads the pieces one after the other. Each piece waits for its own first byte, and the read takes longer than one request for the whole range. S3 reads need no thread of the pool.
+
+An application on Java 17 or 21 with many large reads at once can do one of these:
+
+- Raise `io.tileverse.storage.batch.pool.size` to about 8 threads per large read expected at once. A process sends at most 50 requests at once to one HTTP server, and more threads than that add nothing for it.
+- Set `storage.batch.max-in-flight-fetches` to 1. The ranges are not cut then, and a batch reads one fetch at a time.
+
+For example, with a first byte after 1.2 s and 26 MB/s per request, 16 reads of 128 MiB at once took 9.3 s with a pool of 8, 5.1 s with a pool of 64, and 6.7 s when each was one request.
+
+Over HTTP the pieces also wait for the limit of 50 requests per server, with any executor. In the same example, 32 reads at once took 8.2 s with a pool of 64, and 7.1 s when each was one request. Against an HTTP/1.1 server, raise `io.tileverse.storage.http-client.max-concurrency`. The second item of the list helps with any server.
 
 Some HTTP servers refuse a request for several ranges. A batch then sends one GET per merged range. Over HTTP/2 up to 32 of them are in flight, if `storage.batch.max-in-flight-fetches` is not set. The 32 need virtual threads, used from Java 24 on, or a larger pool. With the `pool` executor the number is the size of the pool, at least 8 and at most 32: raise `io.tileverse.storage.batch.pool.size` to get more. [System Properties](#system-properties) describes both executors.
 

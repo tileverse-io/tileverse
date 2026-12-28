@@ -20,7 +20,9 @@ import io.tileverse.storage.RangeReader;
 import io.tileverse.storage.RangeRequest;
 import io.tileverse.storage.StorageException;
 import io.tileverse.storage.TransientStorageException;
+import io.tileverse.storage.batch.BatchCounts;
 import io.tileverse.storage.batch.BatchExecutors;
+import io.tileverse.storage.batch.BatchPlan;
 import io.tileverse.storage.batch.BatchPlanner;
 import io.tileverse.storage.batch.BatchRunner;
 import io.tileverse.storage.batch.BatchSettings;
@@ -69,8 +71,8 @@ import lombok.extern.slf4j.Slf4j;
  *
  * <p><b>Batched Reads:</b> {@link #readRanges} reads a batch with as few round trips as the server allows: planned
  * fetches travel as multi-range GETs, and each {@code multipart/byteranges} part is routed to its fetches by
- * {@code Content-Range}. The merge policy and the in-flight bound come from the {@link BatchSettings} of the Storage
- * the reader was opened from.
+ * {@code Content-Range}. A large batch travels in several GETs at once, and a large request in parallel pieces. The
+ * merge policy and the in-flight bound come from the {@link BatchSettings} of the Storage that opened the reader.
  *
  * <p><b>Requests in flight:</b> The readers of one server share a {@link RequestLimit} counting their range GETs. The
  * {@code HEAD} sent by {@link #size()} does not count.
@@ -89,7 +91,7 @@ final class HttpRangeReader extends AbstractRangeReader implements RangeReader {
     /** Populated by the first HEAD (size() before any read) or the first range response. */
     private final AtomicReference<Metadata> metadata = new AtomicReference<>(null);
 
-    /** Upper bound of range specs per multi-range GET; groups beyond it run as extra concurrent requests. */
+    /** Upper bound of range specs per multi-range GET; the fetches beyond it travel in other groups. */
     private static final int MAX_RANGE_SPECS_PER_REQUEST = 100;
 
     /**
@@ -234,6 +236,11 @@ final class HttpRangeReader extends AbstractRangeReader implements RangeReader {
         return slotsWithoutMultiRange(BatchExecutors.parallelism());
     }
 
+    @Override
+    protected int minPieceBytes() {
+        return batchSettings.minPieceBytes();
+    }
+
     /**
      * Returns whether the server refused a multi-range GET over HTTP/2 and this reader prefers HTTP/2. Both are checked
      * because the refusal may come from a reader with another client. Over HTTP/1.1 each GET in flight needs a
@@ -259,7 +266,14 @@ final class HttpRangeReader extends AbstractRangeReader implements RangeReader {
     /**
      * Reads a batch with as few round trips as the server allows.
      *
-     * <p>In a first round, the planned fetches travel in groups of at most {@value #MAX_RANGE_SPECS_PER_REQUEST}. A
+     * <p>A request longer than {@link CoalescingPolicy#maxFetchBytes()} may be read in parallel pieces of at least
+     * {@link #minPieceBytes()}. A piece is a fetch of its own, and lands straight at its place in the target. The
+     * position of that target advances once, when both rounds have ended, by the bytes read without interruption from
+     * the start of the request. It does not move if a fetch fails.
+     *
+     * <p>In a first round, the planned fetches travel in groups. A group closes at
+     * {@value #MAX_RANGE_SPECS_PER_REQUEST} fetches, or when its bytes reach the {@link BatchPlan#pieceTarget() piece
+     * length} of the batch. A large batch then has several GETs in flight, and a batch of a few tiles is one GET. A
      * group is one multi-range GET ({@code Range: bytes=a-b,c-d,...}), or a plain range GET if it has a single fetch.
      * The groups run concurrently on the shared batch executor. The parts of a {@code multipart/byteranges} answer are
      * routed to the fetches by {@code Content-Range}, because they may arrive reordered or coalesced. A single-range
@@ -269,7 +283,8 @@ final class HttpRangeReader extends AbstractRangeReader implements RangeReader {
      * short before the end of the object. A 416 may reject a whole group for one range past the end. The fetches
      * starting before the end are read then, or all of them if the object size is unknown. A refused group is left
      * unread, and so are the groups not sent yet when the refusal arrives. After a refusal over HTTP/2 the second round
-     * may have more GETs in flight than the first one (see {@link #maxConcurrentFetches()}).
+     * may have more GETs in flight than the first one (see {@link #maxConcurrentFetches()}). The pieces stay as they
+     * were cut for the first round.
      *
      * <p>A refusal is a 200, or a single-range 206 leaving out bytes of the group before the end of the object. The
      * readers of the process remember it for an hour, and their batches send one GET per fetch. If the server answered
@@ -290,10 +305,11 @@ final class HttpRangeReader extends AbstractRangeReader implements RangeReader {
      * into pooled heap scratch and copied into its targets. Size, ETag, and Last-Modified are captured from the first
      * multipart response like from single-range responses.
      *
-     * <p>Worst-case amplification: the requested bytes plus the gaps the HTTP policy merges, at most
-     * {@link CoalescingPolicy#maxFetchBytes()} per fetch. The result counts one fetch per GET sent, a refused one
-     * included, and as bytes transferred the payload of every part received and of every fetch read with a GET of its
-     * own. The fetch count leaves out the extra GETs sent by a single-range read to complete an answer given in part.
+     * <p>Worst-case amplification: the requested bytes plus the gaps merged by the policy, at most
+     * {@link CoalescingPolicy#maxFetchBytes()} per merged fetch. The result counts one fetch per GET sent, a refused
+     * one included, and as bytes transferred the payload of the parts received and of the fetches read with a GET of
+     * their own. The fetch count leaves out the extra GETs sent by a single-range read to complete an answer given in
+     * part.
      *
      * @param requests the ranges to read and the buffers they land in
      * @return the bytes read per request, in request order, and what the call cost
@@ -307,12 +323,15 @@ final class HttpRangeReader extends AbstractRangeReader implements RangeReader {
         if (requests.isEmpty()) {
             return BatchReadResult.EMPTY;
         }
-        List<PlannedFetch> fetches = BatchPlanner.plan(requests, coalescingPolicy());
-        int[] counts = new int[requests.size()];
+        // read once: the pieces and the groups are cut to fill these slots
+        int slots = maxConcurrentFetches();
+        BatchPlan plan = BatchPlanner.plan(requests, coalescingPolicy(), slots, minPieceBytes());
+        BatchCounts counts = BatchCounts.of(requests);
         BatchCost cost = new BatchCost();
-        List<PlannedFetch> unread = readInGroups(fetches, requests, counts, cost);
+        List<PlannedFetch> unread = readInGroups(plan, slots, requests, counts, cost);
         readWithOneGetEach(unread, requests, counts, cost);
-        return cost.toResult(requests, counts);
+        int[] settled = counts.settle();
+        return cost.toResult(requests, settled);
     }
 
     private boolean sendsOneGetPerFetch() {
@@ -324,17 +343,20 @@ final class HttpRangeReader extends AbstractRangeReader implements RangeReader {
         return origin.multiRange().refusalFor(uri).isPresent();
     }
 
-    /** Sends one GET per group of fetches, and returns the fetches left unread by the answers, in plan order. */
+    /**
+     * Sends one GET per group of fetches, {@code slots} of them at once, and returns the fetches left unread by the
+     * answers, in plan order.
+     */
     private List<PlannedFetch> readInGroups(
-            List<PlannedFetch> fetches, List<RangeRequest> requests, int[] counts, BatchCost cost) {
+            BatchPlan plan, int slots, List<RangeRequest> requests, BatchCounts counts, BatchCost cost) {
         List<GroupAnswer> groups = new ArrayList<>();
-        for (List<PlannedFetch> group : partition(fetches, MAX_RANGE_SPECS_PER_REQUEST)) {
+        for (List<PlannedFetch> group : partition(plan)) {
             groups.add(new GroupAnswer(group));
         }
         BatchRunner.runConcurrently(
                 groups.size(),
                 index -> readGroup(groups.get(index), requests, counts, cost),
-                maxConcurrentFetches(),
+                slots,
                 BatchExecutors::shared);
         List<PlannedFetch> unread = new ArrayList<>();
         for (GroupAnswer group : groups) {
@@ -345,13 +367,13 @@ final class HttpRangeReader extends AbstractRangeReader implements RangeReader {
 
     /** Reads each fetch with a GET of its own, as the batched-read template does. */
     private void readWithOneGetEach(
-            List<PlannedFetch> fetches, List<RangeRequest> requests, int[] counts, BatchCost cost) {
+            List<PlannedFetch> fetches, List<RangeRequest> requests, BatchCounts counts, BatchCost cost) {
         long bytesRead = BatchRunner.runFetches(
                 requests, fetches, fetchReader(), maxConcurrentFetches(), BatchExecutors::shared, counts);
         cost.add(fetches.size(), bytesRead);
     }
 
-    private void readGroup(GroupAnswer group, List<RangeRequest> requests, int[] counts, BatchCost cost) {
+    private void readGroup(GroupAnswer group, List<RangeRequest> requests, BatchCounts counts, BatchCost cost) {
         if (group.fetches().size() == 1) {
             readWithOneGetEach(group.fetches(), requests, counts, cost);
             group.markRead(0);
@@ -368,7 +390,7 @@ final class HttpRangeReader extends AbstractRangeReader implements RangeReader {
     }
 
     /** Sends the multi-range GET of a group and routes its answer. A known refusal leaves the group unread. */
-    private void requestGroup(GroupAnswer group, List<RangeRequest> requests, int[] counts, BatchCost cost)
+    private void requestGroup(GroupAnswer group, List<RangeRequest> requests, BatchCounts counts, BatchCost cost)
             throws IOException, InterruptedException {
         if (isMultiRangeRefused()) {
             return;
@@ -406,7 +428,7 @@ final class HttpRangeReader extends AbstractRangeReader implements RangeReader {
 
     /** Routes a group's response to its fetches, records what it answered, and closes it. */
     private void routeMultiRangeResponse(
-            HttpResponse<InputStream> response, GroupAnswer answer, List<RangeRequest> requests, int[] counts)
+            HttpResponse<InputStream> response, GroupAnswer answer, List<RangeRequest> requests, BatchCounts counts)
             throws IOException {
         try {
             int statusCode = response.statusCode();
@@ -425,7 +447,7 @@ final class HttpRangeReader extends AbstractRangeReader implements RangeReader {
 
     /** Routes the parts of a 206, or its single range. A single range leaving out bytes of the group is a refusal. */
     private void routePartialContent(
-            HttpResponse<InputStream> response, GroupAnswer answer, List<RangeRequest> requests, int[] counts)
+            HttpResponse<InputStream> response, GroupAnswer answer, List<RangeRequest> requests, BatchCounts counts)
             throws IOException {
         String contentType =
                 response.headers().firstValue(HttpHeaderNames.CONTENT_TYPE).orElse("");
@@ -553,7 +575,7 @@ final class HttpRangeReader extends AbstractRangeReader implements RangeReader {
             HttpResponse<InputStream> response,
             GroupAnswer answer,
             List<RangeRequest> requests,
-            int[] counts)
+            BatchCounts counts)
             throws IOException {
         ContentRange.Bytes part;
         while ((part = parser.nextPart()) != null) {
@@ -572,7 +594,7 @@ final class HttpRangeReader extends AbstractRangeReader implements RangeReader {
             ContentRange.Bytes part,
             GroupAnswer answer,
             List<RangeRequest> requests,
-            int[] counts)
+            BatchCounts counts)
             throws IOException {
         List<PlannedFetch> group = answer.fetches();
         long consumed = 0;
@@ -596,26 +618,41 @@ final class HttpRangeReader extends AbstractRangeReader implements RangeReader {
 
     /**
      * Reads the first {@code available} bytes of a fetch out of the current part, records the counts of its requests
-     * and returns the bytes read. The bytes land straight in the targets when the requests follow one another without
-     * overlapping, and go through pooled heap scratch otherwise.
+     * and returns the bytes read.
      */
     private static int readFetchFromPart(
             MultipartByteRangesParser parser,
             PlannedFetch fetch,
             int available,
             List<RangeRequest> requests,
-            int[] counts)
+            BatchCounts counts)
+            throws IOException {
+        int read = readIntoTargets(parser, fetch, available, requests, counts.perRequest());
+        counts.add(fetch, read);
+        return read;
+    }
+
+    /**
+     * Reads the first {@code available} bytes of a fetch out of the current part. The bytes land straight in the
+     * targets when the requests follow one another without overlapping, and go through pooled heap scratch otherwise.
+     */
+    private static int readIntoTargets(
+            MultipartByteRangesParser parser,
+            PlannedFetch fetch,
+            int available,
+            List<RangeRequest> requests,
+            int[] perRequest)
             throws IOException {
         if (fetch.hasDisjointSlices()) {
             FetchTargets targets = FetchTargets.of(fetch, requests);
             int read = readPartIntoTargets(parser, targets, available);
-            targets.settle(read, counts);
+            targets.settle(read, perRequest);
             return read;
         }
         try (PooledByteBuffer pooled = ByteBufferPool.heapBuffer(available)) {
             ByteBuffer scratch = pooled.buffer();
             int read = parser.readBody(scratch, available);
-            fetch.scatter(scratch, read, requests, counts);
+            fetch.scatter(scratch, read, requests, perRequest);
             return read;
         }
     }
@@ -681,19 +718,25 @@ final class HttpRangeReader extends AbstractRangeReader implements RangeReader {
     }
 
     /**
-     * Splits the fetches, in ascending offset order, into groups of at most {@code maxGroupSize} ascending,
-     * non-overlapping fetches. The part router reads each part forward only and cannot hand the same bytes to two
-     * fetches of one group.
+     * Splits the fetches of a plan, in plan order, into groups of ascending, non-overlapping fetches. The part router
+     * reads each part forward only and cannot hand the same bytes to two fetches of one group.
+     *
+     * <p>A group closes at {@value #MAX_RANGE_SPECS_PER_REQUEST} fetches, or when its bytes reach the piece length of
+     * the plan. A piece of a large request has that length at least, and closes its group.
      */
-    private static List<List<PlannedFetch>> partition(List<PlannedFetch> fetches, int maxGroupSize) {
+    private static List<List<PlannedFetch>> partition(BatchPlan plan) {
         List<List<PlannedFetch>> groups = new ArrayList<>();
         List<PlannedFetch> group = new ArrayList<>();
-        for (PlannedFetch fetch : fetches) {
-            if (group.size() == maxGroupSize || startsBeforeGroupEnd(fetch, group)) {
+        long groupBytes = 0;
+        for (PlannedFetch fetch : plan.fetches()) {
+            boolean full = group.size() == MAX_RANGE_SPECS_PER_REQUEST || groupBytes >= plan.pieceTarget();
+            if (full || startsBeforeGroupEnd(fetch, group)) {
                 groups.add(group);
                 group = new ArrayList<>();
+                groupBytes = 0;
             }
             group.add(fetch);
+            groupBytes += fetch.range().length();
         }
         if (!group.isEmpty()) {
             groups.add(group);

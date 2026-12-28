@@ -22,6 +22,9 @@ import java.util.Objects;
  * The targets of a joined fetch: a fetch of requests following one another without overlapping. The bytes of the
  * requests are written straight into their callers' buffers instead of a scratch buffer.
  *
+ * <p>A piece of a large request has one region, at the place of the piece in the target of the request. The pieces of a
+ * request share its target, and {@link BatchCounts} settles them together.
+ *
  * <p>Each request owns a {@link Region} of the fetch, from its offset in the fetch for its length. The bytes between
  * two regions belong to no request: they are read and dropped. Writes land at absolute positions, counted from the
  * target positions captured by {@link #of}, and never move a target's position. Once the fetch has completed,
@@ -38,9 +41,10 @@ public final class FetchTargets {
      * One request's part of a joined fetch.
      *
      * @param offsetInFetch where the request's bytes start in the fetch
-     * @param length the request's length in bytes
+     * @param length the length in bytes of the request, or of its piece
      * @param view a duplicate of the request's target, from the target's position when the targets were built, with
-     *     room for {@code length} bytes; reading into it advances the view, never the target
+     *     room for {@code length} bytes; reading into it advances the view, never the target. The view of a piece
+     *     starts further on, by the offset of the piece in the request
      */
     public record Region(int offsetInFetch, int length, ByteBuffer view) {}
 
@@ -50,16 +54,19 @@ public final class FetchTargets {
     private static final byte[] DROPPED_BYTES = new byte[8192];
 
     private final int length;
+    private final boolean piece;
     private final List<Region> regions;
     private final int[] offsets;
     private final int[] starts;
     private final ByteBuffer[] targets;
     private final int[] requestIndexes;
 
-    private FetchTargets(int length, List<Slice> slices, List<RangeRequest> requests) {
+    private FetchTargets(PlannedFetch fetch, List<RangeRequest> requests) {
+        List<Slice> slices = fetch.slices();
         int count = slices.size();
         List<Region> built = new ArrayList<>(count);
-        this.length = length;
+        this.length = fetch.range().length();
+        this.piece = fetch.isPiece();
         this.offsets = new int[count];
         this.starts = new int[count];
         this.targets = new ByteBuffer[count];
@@ -68,9 +75,10 @@ public final class FetchTargets {
             Slice slice = slices.get(i);
             ByteBuffer target = requests.get(slice.requestIndex()).target();
             checkFits(slice, length, target);
-            int start = target.position();
+            int start = target.position() + slice.offsetInRequest();
             ByteBuffer view = target.duplicate();
             view.limit(start + slice.length());
+            view.position(start);
             built.add(new Region(slice.offsetInFetch(), slice.length(), view));
             offsets[i] = slice.offsetInFetch();
             starts[i] = start;
@@ -84,9 +92,10 @@ public final class FetchTargets {
         if (slice.offsetInFetch() + slice.length() > fetchLength) {
             throw new IllegalArgumentException("slice " + slice + " ends past the fetch of " + fetchLength + " bytes");
         }
-        if (target.remaining() < slice.length()) {
+        int needed = slice.offsetInRequest() + slice.length();
+        if (target.remaining() < needed) {
             throw new IllegalArgumentException("target of request " + slice.requestIndex()
-                    + " has insufficient remaining capacity: " + target.remaining() + " < " + slice.length());
+                    + " has insufficient remaining capacity: " + target.remaining() + " < " + needed);
         }
     }
 
@@ -106,7 +115,7 @@ public final class FetchTargets {
             throw new IllegalArgumentException(
                     "the slices of a joined fetch must follow one another without overlapping");
         }
-        return new FetchTargets(fetch.range().length(), fetch.slices(), requests);
+        return new FetchTargets(fetch, requests);
     }
 
     /**
@@ -186,10 +195,16 @@ public final class FetchTargets {
      * count of a request is what the fetch read of its region: {@code bytesRead - offsetInFetch}, clamped between 0 and
      * the request's length.
      *
+     * <p>A piece of a large request changes nothing here. Its request gets a count when all the pieces have ended, from
+     * {@link BatchCounts#settle()}.
+     *
      * @param bytesRead how many bytes of the fetch were read from its start, gap bytes included
      * @param counts the per-request counts of the batch
      */
     public void settle(int bytesRead, int[] counts) {
+        if (piece) {
+            return;
+        }
         for (int i = 0; i < regions.size(); i++) {
             int count = Math.min(regions.get(i).length(), Math.max(0, bytesRead - offsets[i]));
             counts[requestIndexes[i]] = count;

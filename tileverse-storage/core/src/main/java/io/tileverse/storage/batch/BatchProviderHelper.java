@@ -11,6 +11,7 @@ import io.tileverse.storage.StorageConfig;
 import io.tileverse.storage.StorageParameter;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.OptionalInt;
 
 /**
  * The {@code storage.batch.*} parameters shared by the object-store and HTTP providers, and their resolution into a
@@ -60,11 +61,11 @@ public final class BatchProviderHelper {
             .description("""
                     How many fetches of one batched read may be in flight at once; each completion admits the next. \
                     Peak scratch memory of a batch is at most this bound times the largest merged fetch. Zero \
-                    removes the bound. Default 8.
+                    removes the bound. Default 8. A batch over HTTP/2 against a server that refused a multi-range \
+                    request may have up to 32.
                     """)
             .type(Integer.class)
             .group(GROUP_BATCH)
-            .defaultValue(BatchSettings.DEFAULT_MAX_IN_FLIGHT_FETCHES)
             .build();
 
     private static final List<StorageParameter<?>> PARAMS =
@@ -116,7 +117,9 @@ public final class BatchProviderHelper {
     private static BatchSettings resolve(StorageConfig config, BatchSettings defaults) {
         int maxGap = config.getParameter(BATCH_MAX_GAP).orElse(defaults.maxGapBytes());
         int maxFetch = config.getParameter(BATCH_MAX_FETCH).orElse(defaults.maxFetchBytes());
-        int maxInFlight = config.getParameter(BATCH_MAX_IN_FLIGHT_FETCHES).orElse(defaults.maxInFlightFetches());
+        OptionalInt maxInFlight = config.getParameter(BATCH_MAX_IN_FLIGHT_FETCHES)
+                .map(OptionalInt::of)
+                .orElse(defaults.maxInFlightFetches());
         return new BatchSettings(maxGap, maxFetch, maxInFlight);
     }
 }

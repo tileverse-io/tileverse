@@ -58,6 +58,28 @@ public final class BatchRunner {
             int maxConcurrentFetches,
             Supplier<Executor> executor) {
         int[] counts = new int[requests.size()];
+        long transferred = runFetches(requests, fetches, reader, maxConcurrentFetches, executor, counts);
+        return BatchReadResult.of(requests, counts, fetches.size(), transferred, 0);
+    }
+
+    /**
+     * Runs some of the fetches of a larger batch, for a backend reading the others in its own way.
+     *
+     * @param requests the whole validated batch; the targets of the fetches are written at their current positions
+     * @param fetches the fetches to run
+     * @param reader reads one fetch, normally a {@code readRange} method reference
+     * @param maxConcurrentFetches how many fetches may run at once, at least 1
+     * @param executor supplies the executor for extra workers, resolved only when parallelism is used
+     * @param counts the bytes read per request of the batch, written for the requests of the fetches only
+     * @return the bytes read by the fetches
+     */
+    public static long runFetches(
+            List<RangeRequest> requests,
+            List<PlannedFetch> fetches,
+            FetchReader reader,
+            int maxConcurrentFetches,
+            Supplier<Executor> executor,
+            int[] counts) {
         long[] transferredPerFetch = new long[fetches.size()];
         runConcurrently(
                 fetches.size(),
@@ -68,7 +90,7 @@ public final class BatchRunner {
         for (long perFetch : transferredPerFetch) {
             transferred += perFetch;
         }
-        return BatchReadResult.of(requests, counts, fetches.size(), transferred, 0);
+        return transferred;
     }
 
     /**

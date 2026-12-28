@@ -228,6 +228,21 @@ class BatchRunnerTest {
                 .isEqualTo(10);
     }
 
+    // the counts of the other requests belong to the caller
+    @Test
+    void runFetchesReadsPartOfABatch() {
+        List<RangeRequest> batch = requests(new long[][] {{0, 100}, {50_000, 200}, {99_990, 50}});
+        List<PlannedFetch> fetches = BatchPlanner.plan(batch, CoalescingPolicy.NONE);
+        List<PlannedFetch> lastTwo = fetches.subList(1, 3);
+        int[] counts = {42, 0, 0};
+
+        long transferred = BatchRunner.runFetches(batch, lastTwo, reader, 1, FORBIDDEN_EXECUTOR, counts);
+
+        assertThat(transferred).isEqualTo(210);
+        assertThat(counts).containsExactly(42, 200, 10);
+        assertThat(fetchLog).containsExactly(ByteRange.of(50_000, 200), ByteRange.of(99_990, 50));
+    }
+
     @Test
     void shortFetchClampsItsSlices() {
         List<RangeRequest> batch = requests(new long[][] {{99_990, 10}, {100_010, 10}, {100_100, 5}});

@@ -18,9 +18,11 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.tileverse.storage.Storage;
 import io.tileverse.storage.StorageConfig;
+import io.tileverse.storage.StorageFactory;
 import io.tileverse.storage.batch.BatchProviderHelper;
 import io.tileverse.storage.batch.BatchSettings;
 import io.tileverse.storage.spi.ProcessSettings;
+import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.time.Duration;
@@ -76,6 +78,35 @@ class HttpStorageProviderTest {
 
         try (HttpRangeReader reader = (HttpRangeReader) storage.openRangeReader("data.bin")) {
             assertThat(reader.batchSettings()).isEqualTo(BatchSettings.httpDefaults());
+        }
+    }
+
+    // the factory copies the declared default of a parameter into the config, as if the user had set it
+    @Test
+    void unsetInFlightReachesTheReader() throws IOException {
+        try (Storage storage = StorageFactory.open(TEST_URI);
+                HttpRangeReader reader = (HttpRangeReader) storage.openRangeReader("data.bin")) {
+            BatchSettings settings = reader.batchSettings();
+
+            assertThat(settings.maxInFlightFetches()).isEmpty();
+            assertThat(settings.concurrencyCap()).isEqualTo(8);
+        }
+    }
+
+    @Test
+    void explicitEightStaysEight() throws IOException {
+        URI uri = URI.create("https://eight-in-flight.example.com/data.bin");
+        HttpOrigins.processWide().forget(uri);
+        StorageConfig config = new StorageConfig(uri).setParameter(BatchProviderHelper.BATCH_MAX_IN_FLIGHT_FETCHES, 8);
+
+        try (Storage storage = StorageFactory.open(config);
+                HttpRangeReader reader = (HttpRangeReader) storage.openRangeReader("data.bin")) {
+            assertThat(reader.batchSettings().maxInFlightFetches()).hasValue(8);
+
+            reader.origin().multiRange().refused(uri, HttpClient.Version.HTTP_2);
+            assertThat(reader.maxConcurrentFetches()).isEqualTo(8);
+        } finally {
+            HttpOrigins.processWide().forget(uri);
         }
     }
 

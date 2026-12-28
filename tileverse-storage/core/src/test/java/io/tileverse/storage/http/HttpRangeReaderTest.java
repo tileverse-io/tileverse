@@ -1170,7 +1170,7 @@ class HttpRangeReaderTest {
     /** The server of a test, with a limit of its own. A read left waiting for a permit fails after 5 seconds. */
     private static HttpOrigin originWithLimit(int maxConcurrency) {
         HttpClientSettings settings = new HttpClientSettings(maxConcurrency, Duration.ofSeconds(5));
-        return new HttpOrigin("http://localhost", settings);
+        return new HttpOrigin("http://localhost", settings, System::nanoTime);
     }
 
     /** A reader with an HTTP client of its own, under the limit of {@code origin}. */

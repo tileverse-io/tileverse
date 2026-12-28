@@ -8,6 +8,7 @@ package io.tileverse.storage.batch;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.util.OptionalInt;
 import org.junit.jupiter.api.Test;
 
 class BatchSettingsTest {
@@ -21,6 +22,13 @@ class BatchSettingsTest {
     @Test
     void rejectsANegativeInFlightBound() {
         assertThatThrownBy(() -> new BatchSettings(0, 1024, -1)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void rejectsANullInFlightBound() {
+        assertThatThrownBy(() -> new BatchSettings(0, 1024, null))
+                .isInstanceOf(NullPointerException.class)
+                .hasMessage("maxInFlightFetches cannot be null");
     }
 
     @Test
@@ -41,9 +49,21 @@ class BatchSettingsTest {
     }
 
     @Test
-    void defaultsCombineTheBackendPolicyWithEightInFlight() {
-        assertThat(BatchSettings.objectStoreDefaults())
-                .isEqualTo(BatchSettings.of(CoalescingPolicy.objectStoreDefaults(), 8));
-        assertThat(BatchSettings.httpDefaults()).isEqualTo(BatchSettings.of(CoalescingPolicy.httpDefaults(), 8));
+    void unsetInFlightCapsAtEight() {
+        BatchSettings unset = new BatchSettings(0, 1024, OptionalInt.empty());
+
+        assertThat(unset.concurrencyCap()).isEqualTo(8);
+        assertThat(unset).isNotEqualTo(new BatchSettings(0, 1024, 8));
+    }
+
+    @Test
+    void defaultsLeaveInFlightUnset() {
+        BatchSettings objectStore = BatchSettings.objectStoreDefaults();
+        BatchSettings http = BatchSettings.httpDefaults();
+
+        assertThat(objectStore.coalescingPolicy()).isEqualTo(CoalescingPolicy.objectStoreDefaults());
+        assertThat(objectStore.maxInFlightFetches()).isEmpty();
+        assertThat(http.coalescingPolicy()).isEqualTo(CoalescingPolicy.httpDefaults());
+        assertThat(http.maxInFlightFetches()).isEmpty();
     }
 }

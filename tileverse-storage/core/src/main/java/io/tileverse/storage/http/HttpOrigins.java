@@ -42,7 +42,8 @@ final class HttpOrigins {
      * @throws IllegalArgumentException if the origin is new and a process setting has an invalid value
      */
     HttpOrigin of(URI uri) {
-        return origins.computeIfAbsent(serverOf(uri), server -> new HttpOrigin(server, settings.get()));
+        return origins.computeIfAbsent(
+                serverOf(uri), server -> new HttpOrigin(server, settings.get(), System::nanoTime));
     }
 
     /** Forgets the origin of the server named by {@code uri}, for tests: the next one starts clean. */

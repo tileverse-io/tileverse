@@ -38,7 +38,8 @@ class BatchProviderHelperTest {
         assertThat(objectStore.maxGapBytes()).isBetween(340_000, 360_000);
         assertThat(http.maxGapBytes()).isBetween(225_000, 240_000);
         assertThat(objectStore.maxFetchBytes()).isEqualTo(CoalescingPolicy.DEFAULT_MAX_FETCH_BYTES);
-        assertThat(objectStore.maxInFlightFetches()).isEqualTo(BatchSettings.DEFAULT_MAX_IN_FLIGHT_FETCHES);
+        assertThat(objectStore.maxInFlightFetches()).isEmpty();
+        assertThat(http.maxInFlightFetches()).isEmpty();
     }
 
     @Test
@@ -50,7 +51,7 @@ class BatchProviderHelperTest {
         BatchSettings settings = BatchProviderHelper.httpSettings(config);
 
         assertThat(settings.maxGapBytes()).isEqualTo(-1);
-        assertThat(settings.maxInFlightFetches()).isZero();
+        assertThat(settings.maxInFlightFetches()).hasValue(0);
     }
 
     @Test

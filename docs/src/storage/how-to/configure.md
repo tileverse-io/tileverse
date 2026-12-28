@@ -188,9 +188,13 @@ The object-store and HTTP providers accept three parameters that tune how the re
 | :--- | :--- | :--- |
 | `storage.batch.max-gap` | Largest gap, in bytes, between two ranges of a batch fetched along with them as one request; negative disables merging | derived from the backend's connection profile: about 350 KB for object stores, 230 KB for HTTP |
 | `storage.batch.max-fetch` | Upper bound, in bytes, on one merged fetch | 32 MiB |
-| `storage.batch.max-in-flight-fetches` | Fetches of one batch in flight at once; 0 removes the bound | 8 |
+| `storage.batch.max-in-flight-fetches` | Fetches of one batch in flight at once; 0 removes the bound | 8, or up to 32 over HTTP/2 against a server refusing multi-range requests |
 
 The gap is a property of the deployment: measure it per latency and bandwidth profile with the `BatchReadResult` every `readRanges` call returns. Two stores on different endpoints can be tuned apart, since each `Storage` resolves the three values once when it is created.
+
+Some HTTP servers refuse a request for several ranges. A batch then sends one GET per merged range. Over HTTP/2 up to 32 of them are in flight, if `storage.batch.max-in-flight-fetches` is not set. The 32 need virtual threads, used from Java 24 on, or a larger pool. With the `pool` executor the number is the size of the pool, at least 8 and at most 32: raise `io.tileverse.storage.batch.pool.size` to get more. [System Properties](#system-properties) describes both executors.
+
+A value set by you always wins, including 8. In 2.1 the parameter declared 8 as its default, and a configuration saved with that default has an explicit 8. It keeps 8 requests in flight until you remove the parameter.
 
 ### System Properties
 

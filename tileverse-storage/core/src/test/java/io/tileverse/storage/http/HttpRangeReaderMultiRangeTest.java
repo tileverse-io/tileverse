@@ -16,16 +16,19 @@ import static com.github.tomakehurst.wiremock.core.WireMockConfiguration.wireMoc
 import static io.tileverse.storage.RangeReaderTestSupport.counts;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assumptions.assumeThat;
+import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 
+import com.github.tomakehurst.wiremock.WireMockServer;
+import com.github.tomakehurst.wiremock.client.MappingBuilder;
 import com.github.tomakehurst.wiremock.client.ResponseDefinitionBuilder;
 import com.github.tomakehurst.wiremock.extension.ResponseDefinitionTransformerV2;
 import com.github.tomakehurst.wiremock.http.ResponseDefinition;
 import com.github.tomakehurst.wiremock.junit5.WireMockExtension;
-import com.github.tomakehurst.wiremock.stubbing.Scenario;
 import com.github.tomakehurst.wiremock.stubbing.ServeEvent;
 import io.tileverse.io.ByteBufferPool;
 import io.tileverse.storage.BatchReadResult;
@@ -34,6 +37,7 @@ import io.tileverse.storage.RangeReaderTestSupport;
 import io.tileverse.storage.RangeRequest;
 import io.tileverse.storage.StorageException;
 import io.tileverse.storage.TransientStorageException;
+import io.tileverse.storage.batch.BatchExecutors;
 import io.tileverse.storage.batch.BatchSettings;
 import io.tileverse.storage.batch.CoalescingPolicy;
 import java.io.ByteArrayOutputStream;
@@ -46,8 +50,13 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.OptionalInt;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -69,6 +78,20 @@ class HttpRangeReaderMultiRangeTest {
     private static final int FILE_SIZE = 1_000_000;
     private static final String BOUNDARY = "RANGE_PART";
 
+    private static final String OTHER_PATH = "/other.bin";
+    private static final String MULTI_RANGE = "bytes=.*,.*";
+    private static final long[][] TWO_RANGES = {{0, 100}, {600_000, 200}};
+
+    /**
+     * Fetches of at most 1000 bytes. The second and the third range of {@link #TWO_GROUPS} overlap, and cannot travel
+     * in one group.
+     */
+    private static final BatchSettings SMALL_FETCHES = new BatchSettings(1_000, 1_000, 8);
+
+    private static final long[][] TWO_GROUPS = {{0, 100}, {5_000, 1_500}, {5_500, 1_500}, {600_000, 100}};
+    private static final String FIRST_GROUP = "bytes=0-99,5000-6499";
+    private static final String SECOND_GROUP = "bytes=5500-6999,600000-600099";
+
     private final HoldUntilReleased holdUntilReleased = new HoldUntilReleased();
 
     // Loopback only: a wildcard socket may share its port with an IPv4 listener of another process, and that
@@ -82,13 +105,20 @@ class HttpRangeReaderMultiRangeTest {
 
     @BeforeEach
     void createReader() {
-        URI uri = URI.create("http://localhost:" + wm.getPort() + TEST_PATH);
+        URI uri = uriOf(TEST_PATH);
+        HttpOrigins.processWide().forget(uri);
         reader = RangeReaderTestSupport.httpReader(uri);
     }
 
+    // a later test of this process may get the same port
     @AfterEach
     void closeReader() throws IOException {
         reader.close();
+        HttpOrigins.processWide().forget(uriOf(TEST_PATH));
+    }
+
+    private URI uriOf(String path) {
+        return URI.create("http://localhost:" + wm.getPort() + path);
     }
 
     private static byte byteAt(long offset) {
@@ -728,13 +758,14 @@ class HttpRangeReaderMultiRangeTest {
     }
 
     /**
-     * Two groups (101 fetches, cap 100): the first succeeds as multipart and scatters, the second gets a 200. The
-     * fallback must restore every target position before re-reading; a double write would leave twice the bytes in a
-     * target and fail the content assertions.
+     * Two groups (102 fetches, cap 100): the first succeeds as multipart and scatters, the second gets a 200 once the
+     * first one was sent. Only the two fetches of the second group get a GET of their own. Another read of the first
+     * group would leave twice the bytes in its targets and fail the content assertions.
      */
     @Test
-    void fallbackAfterAPartiallyScatteredGroupRestoresTargetPositions() throws IOException {
-        int fetchCount = 101;
+    @Timeout(30)
+    void refusalWritesNoTargetTwice() throws IOException {
+        int fetchCount = 102;
         long stride = 300_000L;
         long[][] ranges = new long[fetchCount][];
         StringBuilder firstGroupSpecs = new StringBuilder("bytes=");
@@ -749,7 +780,7 @@ class HttpRangeReaderMultiRangeTest {
                 firstGroupParts[i] = ranges[i];
             }
         }
-        String lastFetchSpec = "bytes=" + (100 * stride) + "-" + (100 * stride + 9);
+        String secondGroupSpecs = "bytes=30000000-30000009,30300000-30300009";
 
         // constant-content fixture: any correct read yields bytes of 7; a position bug shows as extra bytes
         byte[] constantTen = new byte[10];
@@ -777,19 +808,19 @@ class HttpRangeReaderMultiRangeTest {
                 .willReturn(aResponse()
                         .withStatus(206)
                         .withHeader("Content-Type", "multipart/byteranges; boundary=" + BOUNDARY)
-                        .withBody(firstBody.toByteArray())));
+                        .withBody(firstBody.toByteArray())
+                        .withTransformer(HoldUntilReleased.NAME, HoldUntilReleased.RELEASE, true)));
         wm.stubFor(get(urlEqualTo(TEST_PATH))
-                .inScenario("multi-range-flip")
-                .whenScenarioStateIs(Scenario.STARTED)
-                .withHeader("Range", equalTo(lastFetchSpec))
-                .willSetStateTo("fell-back")
-                .willReturn(aResponse()
-                        .withStatus(200)
-                        .withHeader("Content-Type", "application/octet-stream")
-                        .withBody(constantTen)));
+                .withHeader("Range", equalTo(secondGroupSpecs))
+                .willReturn(wholeObject().withTransformers(HoldUntilReleased.NAME)));
 
         List<RangeRequest> requests = batchOf(ranges);
-        int[] counts = counts(reader.readRanges(requests));
+        BatchReadResult result = reader.readRanges(requests);
+
+        int[] counts = counts(result);
+        assertThat(result.fetches())
+                .as("the GETs of the two groups and of the last two fetches")
+                .isEqualTo(4);
 
         for (int i = 0; i < fetchCount; i++) {
             assertThat(counts[i]).as("bytes for entry " + i).isEqualTo(10);
@@ -801,54 +832,324 @@ class HttpRangeReaderMultiRangeTest {
         }
     }
 
-    /**
-     * Under a 1000-byte fetch cap the batch plans as two groups, {@code 0-99} and {@code 50-1549,600000-600099}. The
-     * second group's answer leaves out {@code 600000-600099}, read with an extra GET, and the first group's GET gets a
-     * 200. The 200 is held until the second group's GET arrives, as a refusal keeps groups not yet started from
-     * running. The fallback reads the whole batch again, and the result counts every GET sent before and after the
-     * refusal.
-     */
+    @Test
+    void refusalIsKnownToOtherReaders() throws IOException {
+        stubTheTwoRanges(TEST_PATH, wholeObject());
+        stubSingleRangeGets(TEST_PATH);
+        stubSingleRangeGets(OTHER_PATH);
+        reader.readRanges(batchOf(TWO_RANGES));
+
+        try (RangeReader other = RangeReaderTestSupport.httpReader(uriOf(OTHER_PATH))) {
+            assertReads(other, TWO_RANGES);
+        }
+
+        verifyMultiRangeGets(1, TEST_PATH);
+        verifyMultiRangeGets(0, OTHER_PATH);
+    }
+
+    @Test
+    void mixedServerKeepsMultiRange() throws IOException {
+        stubTheTwoRanges(OTHER_PATH, multipartResponse(multipartBody(TWO_RANGES)));
+        stubTheTwoRanges(TEST_PATH, wholeObject());
+        stubSingleRangeGets(TEST_PATH);
+
+        try (RangeReader other = RangeReaderTestSupport.httpReader(uriOf(OTHER_PATH))) {
+            assertReads(other, TWO_RANGES);
+            assertReads(reader, TWO_RANGES);
+            assertReads(other, TWO_RANGES);
+            assertReads(reader, TWO_RANGES);
+        }
+
+        verifyMultiRangeGets(2, OTHER_PATH);
+        verifyMultiRangeGets(1, TEST_PATH);
+    }
+
+    @Test
+    void multiRangeIsTriedAgainLater() {
+        stubTheTwoRanges(TEST_PATH, wholeObject());
+        stubSingleRangeGets(TEST_PATH);
+        AtomicLong clock = new AtomicLong();
+        HttpOrigin origin = originWithOnePermit(clock::get);
+
+        try (HttpRangeReader patient = readerUnder(origin, BatchSettings.httpDefaults())) {
+            assertReads(patient, TWO_RANGES);
+            clock.addAndGet(MultiRangeSupport.REFUSAL_LIFETIME.toNanos());
+            assertReads(patient, TWO_RANGES);
+        }
+
+        verifyMultiRangeGets(2, TEST_PATH);
+    }
+
+    // a server without multi-range support may answer a single range too
+    @Test
+    void oneFetchIsNoProofOfSupport() {
+        stubRangeGet(TEST_PATH, "bytes=0-99,2000000-2000009", singleRange(0, 100));
+        stubTheTwoRanges(wholeObject());
+        stubSingleRangeGets();
+        HttpOrigin origin = originWithOnePermit();
+
+        try (HttpRangeReader limited = readerUnder(origin)) {
+            assertReads(limited, new long[][] {{0, 100}, {2_000_000, 10}});
+            assertReads(limited, TWO_RANGES);
+        }
+
+        assertThat(origin.multiRange().refusalFor(uriOf(OTHER_PATH))).isPresent();
+    }
+
+    // the body is cut inside the third fetch: the server has proven its support by then
+    @Test
+    void twoFetchesReadAreProofOfSupport() throws IOException {
+        long[][] ranges = {{0, 100}, {300_000, 100}, {600_000, 100}};
+        byte[] body = multipartBody(ranges);
+        byte[] cutBody = Arrays.copyOf(body, body.length - 50);
+        stubRangeGet(TEST_PATH, "bytes=0-99,300000-300099,600000-600099", multipartResponse(cutBody));
+        HttpOrigin origin = originWithOnePermit();
+        List<RangeRequest> requests = batchOf(ranges);
+
+        try (HttpRangeReader limited = readerUnder(origin)) {
+            assertThatThrownBy(() -> limited.readRanges(requests)).isInstanceOf(TransientStorageException.class);
+        }
+
+        origin.multiRange().refused(uriOf(TEST_PATH), HttpClient.Version.HTTP_1_1);
+        assertThat(origin.multiRange().refusalFor(uriOf(OTHER_PATH))).isEmpty();
+    }
+
+    // the 200 waits for the GET of the second group, because a known refusal would keep that group from being sent
     @Test
     @Timeout(30)
-    void refusalAfterAnExtraGetReadsTheWholeBatchAgain() throws IOException {
+    void refusalKeepsTheOtherGroups() throws IOException {
+        stubRangeGet(TEST_PATH, FIRST_GROUP, wholeObject().withTransformers(HoldUntilReleased.NAME));
+        stubRangeGet(
+                TEST_PATH,
+                SECOND_GROUP,
+                multipartResponse(multipartBody(new long[][] {{5_500, 1_500}, {600_000, 100}}))
+                        .withTransformer(HoldUntilReleased.NAME, HoldUntilReleased.RELEASE, true));
         stubSingleRangeGet(0, 100);
-        stubSingleRangeGet(50, 1500);
-        stubSingleRangeGet(600_000, 100);
-        // registered after the single-range stub of 0-99: WireMock picks the most recently added matching stub
-        wm.stubFor(get(urlEqualTo(TEST_PATH))
-                .inScenario("first-group-refused")
-                .whenScenarioStateIs(Scenario.STARTED)
-                .withHeader("Range", equalTo("bytes=0-99"))
-                .willSetStateTo("refused")
-                .willReturn(aResponse()
-                        .withStatus(200)
-                        .withHeader("Content-Type", "application/octet-stream")
-                        .withBody(slice(0, 1000))
-                        .withTransformers(HoldUntilReleased.NAME)));
-        wm.stubFor(get(urlEqualTo(TEST_PATH))
-                .withHeader("Range", equalTo("bytes=50-1549,600000-600099"))
-                .willReturn(multipartResponse(multipartBody(new long[][] {{50, 1500}}))
-                        .withTransformer(HoldUntilReleased.NAME, HoldUntilReleased.RELEASE, true)));
-        BatchSettings smallFetches = new BatchSettings(1000, 1000, 8);
-        URI uri = URI.create("http://localhost:" + wm.getPort() + TEST_PATH);
-        try (HttpRangeReader capped =
-                new HttpRangeReader(uri, HttpClient.newHttpClient(), HttpAuthentication.NONE, smallFetches)) {
-            List<RangeRequest> requests = batchOf(new long[][] {{0, 100}, {50, 1500}, {600_000, 100}});
+        stubSingleRangeGet(5_000, 1_500);
+        List<RangeRequest> requests = batchOf(TWO_GROUPS);
 
-            BatchReadResult result = capped.readRanges(requests);
-
-            assertContents(requests, counts(result));
-            wm.verify(2, getRequestedFor(urlEqualTo(TEST_PATH)).withHeader("Range", equalTo("bytes=0-99")));
-            wm.verify(1, getRequestedFor(urlEqualTo(TEST_PATH)).withHeader("Range", equalTo("bytes=50-1549")));
-            wm.verify(2, getRequestedFor(urlEqualTo(TEST_PATH)).withHeader("Range", equalTo("bytes=600000-600099")));
-            wm.verify(6, getRequestedFor(urlEqualTo(TEST_PATH)));
-            assertThat(result.fetches())
-                    .as("both multi-range GETs, the extra GET, and one GET per planned fetch after the refusal")
-                    .isEqualTo(6);
-            assertThat(result.bytesTransferred())
-                    .as("the part and the extra GET before the refusal, then the whole batch again")
-                    .isEqualTo(1500 + 100 + 1700);
+        BatchReadResult result;
+        try (HttpRangeReader capped = readerWith(SMALL_FETCHES)) {
+            result = capped.readRanges(requests);
         }
+
+        assertContents(requests, counts(result));
+        wm.verify(4, getRequestedFor(urlEqualTo(TEST_PATH)));
+        wm.verify(0, getRequestedFor(urlEqualTo(TEST_PATH)).withHeader("Range", equalTo("bytes=5500-6999")));
+        wm.verify(0, getRequestedFor(urlEqualTo(TEST_PATH)).withHeader("Range", equalTo("bytes=600000-600099")));
+        assertThat(result.fetches())
+                .as("the GETs of the two groups and of the two refused fetches")
+                .isEqualTo(4);
+        assertThat(result.bytesTransferred()).as("nothing is read twice").isEqualTo(3_200);
+    }
+
+    @Test
+    void knownRefusalStopsTheNextGroups() {
+        stubRangeGet(TEST_PATH, FIRST_GROUP, wholeObject());
+        stubEachRangeOfTheTwoGroups();
+        BatchSettings oneGroupAtATime = new BatchSettings(1_000, 1_000, 1);
+        AtomicInteger requestsBuilt = new AtomicInteger();
+        HttpAuthentication countingRequests = (client, request) -> {
+            requestsBuilt.incrementAndGet();
+            return request;
+        };
+        List<RangeRequest> requests = batchOf(TWO_GROUPS);
+
+        BatchReadResult result;
+        try (HttpRangeReader sequential =
+                new HttpRangeReader(uriOf(TEST_PATH), HttpClient.newHttpClient(), countingRequests, oneGroupAtATime)) {
+            result = sequential.readRanges(requests);
+        }
+
+        assertContents(requests, counts(result));
+        verifyMultiRangeGets(1, TEST_PATH);
+        wm.verify(5, getRequestedFor(urlEqualTo(TEST_PATH)));
+        assertThat(result.fetches()).as("the refused GET and one GET per fetch").isEqualTo(5);
+        assertThat(requestsBuilt).as("none for the group left unsent").hasValue(5);
+    }
+
+    // one request at a time: a group waits for the permit while the other one is refused
+    @Test
+    @Timeout(30)
+    void refusalDuringTheWaitCounts() throws Exception {
+        stubRangeGet(TEST_PATH, FIRST_GROUP, wholeObject().withTransformers(HoldUntilReleased.NAME));
+        stubRangeGet(TEST_PATH, SECOND_GROUP, wholeObject().withTransformers(HoldUntilReleased.NAME));
+        stubEachRangeOfTheTwoGroups();
+        HttpOrigin origin = originWithOnePermit();
+        List<RangeRequest> requests = batchOf(TWO_GROUPS);
+
+        BatchReadResult result;
+        try (HttpRangeReader limited = readerUnder(origin, SMALL_FETCHES)) {
+            CompletableFuture<BatchReadResult> read = CompletableFuture.supplyAsync(() -> limited.readRanges(requests));
+            await().until(() -> origin.limit().waiting() == 1);
+            holdUntilReleased.release();
+            result = read.get(20, TimeUnit.SECONDS);
+        }
+
+        assertContents(requests, counts(result));
+        verifyMultiRangeGets(1, TEST_PATH);
+        assertThat(result.fetches()).isEqualTo(5);
+        assertThat(origin.limit().available()).as("the group left unsent").isEqualTo(1);
+    }
+
+    /** Each row is the parallelism of the batch executor and the slots of a batch without multi-range GETs. */
+    static Stream<Arguments> slotsPerParallelism() {
+        return Stream.of(
+                Arguments.of(4, 8),
+                Arguments.of(8, 8),
+                Arguments.of(16, 16),
+                Arguments.of(200, 32),
+                Arguments.of(Integer.MAX_VALUE, 32));
+    }
+
+    @ParameterizedTest
+    @MethodSource("slotsPerParallelism")
+    void slotsFollowThePool(int parallelism, int expectedSlots) {
+        assertThat(HttpRangeReader.slotsWithoutMultiRange(parallelism)).isEqualTo(expectedSlots);
+    }
+
+    @Test
+    void refusalOverHttp2RaisesTheSlots() {
+        stubTheTwoRanges(wholeObject());
+        stubSingleRangeGets();
+
+        try (HttpRangeReader unset = readerWith(BatchSettings.httpDefaults())) {
+            assertThat(unset.maxConcurrentFetches()).isEqualTo(8);
+            assertReads(unset, TWO_RANGES);
+            assertThat(unset.maxConcurrentFetches()).isEqualTo(slotsOfThisProcess());
+        }
+    }
+
+    // eight GETs are answered once the ninth one arrives: a batch keeping its eight slots would fail
+    @Test
+    @Timeout(30)
+    void refusedBatchGetsTheSlots() {
+        assumeThat(slotsOfThisProcess()).isGreaterThan(8);
+        long[][] ranges = new long[9][];
+        for (int i = 0; i < 8; i++) {
+            ranges[i] = new long[] {i * 100_000L, 100};
+            stubRangeGet(
+                    TEST_PATH,
+                    "bytes=" + ranges[i][0] + "-" + (ranges[i][0] + 99),
+                    singleRange(ranges[i][0], 100).withTransformers(HoldUntilReleased.NAME));
+        }
+        ranges[8] = new long[] {800_000, 100};
+        stubRangeGet(
+                TEST_PATH,
+                "bytes=800000-800099",
+                singleRange(800_000, 100).withTransformer(HoldUntilReleased.NAME, HoldUntilReleased.RELEASE, true));
+        wm.stubFor(get(urlEqualTo(TEST_PATH))
+                .withHeader("Range", matching(MULTI_RANGE))
+                .willReturn(wholeObject()));
+        BatchSettings unsetWithoutGaps = new BatchSettings(0, 1_000, OptionalInt.empty());
+
+        try (HttpRangeReader unset = readerWith(unsetWithoutGaps)) {
+            assertReads(unset, ranges);
+        }
+
+        verifyMultiRangeGets(1, TEST_PATH);
+    }
+
+    @Test
+    void http1ServerKeepsEightSlots() {
+        WireMockServer http1 = new WireMockServer(
+                wireMockConfig().dynamicPort().bindAddress("127.0.0.1").http2PlainDisabled(true));
+        try {
+            http1.start();
+            http1.stubFor(rangeGet(TEST_PATH, "bytes=0-99,600000-600199", wholeObject()));
+            http1.stubFor(rangeGet(TEST_PATH, "bytes=0-99", singleRange(0, 100)));
+            http1.stubFor(rangeGet(TEST_PATH, "bytes=600000-600199", singleRange(600_000, 200)));
+
+            assertRefusalOverHttp1KeepsEightSlots(URI.create("http://localhost:" + http1.port() + TEST_PATH));
+        } finally {
+            http1.stop();
+        }
+    }
+
+    private static void assertRefusalOverHttp1KeepsEightSlots(URI uri) {
+        HttpClient client = HttpClient.newHttpClient();
+        HttpOrigin origin = originWithOnePermit();
+
+        try (HttpRangeReader unset =
+                new HttpRangeReader(uri, client, HttpAuthentication.NONE, BatchSettings.httpDefaults(), origin)) {
+            assertReads(unset, TWO_RANGES);
+
+            assertThat(refusalVersion(origin, uri)).isEqualTo(HttpClient.Version.HTTP_1_1);
+            assertThat(unset.maxConcurrentFetches()).isEqualTo(8);
+        }
+    }
+
+    @Test
+    void http1ClientKeepsEightSlots() {
+        stubTheTwoRanges(wholeObject());
+        stubSingleRangeGets();
+        HttpClient http1 =
+                HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build();
+        URI uri = uriOf(TEST_PATH);
+        HttpOrigin origin = originWithOnePermit();
+
+        try (HttpRangeReader http2Reader = readerUnder(origin);
+                HttpRangeReader http1Reader = new HttpRangeReader(
+                        uri, http1, HttpAuthentication.NONE, BatchSettings.httpDefaults(), origin)) {
+            assertReads(http2Reader, TWO_RANGES);
+            assertReads(http1Reader, TWO_RANGES);
+
+            assertThat(refusalVersion(origin, uri)).isEqualTo(HttpClient.Version.HTTP_2);
+            assertThat(http1Reader.maxConcurrentFetches()).isEqualTo(8);
+        }
+    }
+
+    /** The slots of a batch over HTTP/2 after a refusal, 8 if this process has a small pool of platform threads. */
+    private static int slotsOfThisProcess() {
+        return HttpRangeReader.slotsWithoutMultiRange(BatchExecutors.parallelism());
+    }
+
+    private static HttpClient.Version refusalVersion(HttpOrigin origin, URI uri) {
+        return origin.multiRange().refusalFor(uri).orElseThrow().version();
+    }
+
+    // the GETs are answered in part: the same answer to a multi-range GET would be a refusal
+    @Test
+    void groupOfOneIsAPlainGet() {
+        wm.stubFor(get(urlEqualTo(TEST_PATH))
+                .withHeader("Range", equalTo("bytes=0-1499"))
+                .willReturn(aResponse()
+                        .withStatus(206)
+                        .withHeader("Content-Range", "bytes 0-999/" + FILE_SIZE)
+                        .withBody(slice(0, 1_000))));
+        stubSingleRangeGet(1_000, 500);
+        HttpOrigin origin = originWithOnePermit();
+        List<RangeRequest> requests = batchOf(new long[][] {{0, 1_500}, {0, 1_500}});
+
+        BatchReadResult result;
+        try (HttpRangeReader capped = readerUnder(origin, SMALL_FETCHES)) {
+            result = capped.readRanges(requests);
+        }
+
+        assertContents(requests, counts(result));
+        assertThat(result.fetches()).isEqualTo(2);
+        wm.verify(2, getRequestedFor(urlEqualTo(TEST_PATH)).withHeader("Range", equalTo("bytes=0-1499")));
+        assertThat(origin.multiRange().refusalFor(uriOf(TEST_PATH))).isEmpty();
+    }
+
+    // the first of the three GETs is answered once another one arrives: one GET at a time would fail
+    @Test
+    @Timeout(30)
+    void unansweredFetchesReadTogether() throws IOException {
+        long[][] ranges = {{0, 100}, {300_000, 100}, {600_000, 100}, {900_000, 100}};
+        stubMultiRangeGet(ranges, new long[][] {{0, 100}});
+        stubRangeGet(
+                TEST_PATH, "bytes=300000-300099", singleRange(300_000, 100).withTransformers(HoldUntilReleased.NAME));
+        for (long offset : new long[] {600_000, 900_000}) {
+            stubRangeGet(
+                    TEST_PATH,
+                    "bytes=" + offset + "-" + (offset + 99),
+                    singleRange(offset, 100).withTransformer(HoldUntilReleased.NAME, HoldUntilReleased.RELEASE, true));
+        }
+
+        assertReads(reader, ranges);
+
+        wm.verify(4, getRequestedFor(urlEqualTo(TEST_PATH)));
     }
 
     @Test
@@ -942,55 +1243,86 @@ class HttpRangeReaderMultiRangeTest {
 
     // Two groups run one at a time: the first settles a joined fetch, then the second gets a 200.
     @Test
-    void refusalRestoresJoinedTargets() throws IOException {
+    void refusalKeepsJoinedTargets() throws IOException {
         long stride = 2_000;
         List<long[]> ranges = new ArrayList<>(List.of(new long[] {0, 10}, new long[] {20, 10}));
         long[][] firstGroup = new long[100][];
         firstGroup[0] = new long[] {0, 30};
-        stubSingleRangeGet(0, 30);
-        for (int i = 1; i <= 100; i++) {
+        for (int i = 1; i <= 101; i++) {
             ranges.add(new long[] {i * stride, 10});
-            stubSingleRangeGet(i * stride, 10);
             if (i < 100) {
                 firstGroup[i] = new long[] {i * stride, 10};
             }
         }
         stubMultiRangeGet(firstGroup, firstGroup);
-        // registered after the single-range stub of the same range: WireMock picks the most recently added match
-        wm.stubFor(get(urlEqualTo(TEST_PATH))
-                .inScenario("second-group-refused")
-                .whenScenarioStateIs(Scenario.STARTED)
-                .withHeader("Range", equalTo("bytes=200000-200009"))
-                .willSetStateTo("refused")
-                .willReturn(aResponse()
-                        .withStatus(200)
-                        .withHeader("Content-Type", "application/octet-stream")
-                        .withBody(slice(0, 1_000))));
+        stubRangeGet(TEST_PATH, "bytes=200000-200009,202000-202009", wholeObject());
+        stubSingleRangeGet(200_000, 10);
+        stubSingleRangeGet(202_000, 10);
         BatchSettings oneGroupAtATime = new BatchSettings(1_000, 1_000_000, 1);
-        URI uri = URI.create("http://localhost:" + wm.getPort() + TEST_PATH);
-        try (HttpRangeReader sequential =
-                new HttpRangeReader(uri, HttpClient.newHttpClient(), HttpAuthentication.NONE, oneGroupAtATime)) {
-            List<RangeRequest> requests = batchOf(ranges.toArray(long[][]::new));
 
-            assertContents(requests, counts(sequential.readRanges(requests)));
+        try (HttpRangeReader sequential = readerWith(oneGroupAtATime)) {
+            assertReads(sequential, ranges.toArray(long[][]::new));
         }
-        wm.verify(1, getRequestedFor(urlEqualTo(TEST_PATH)).withHeader("Range", equalTo("bytes=0-29")));
+
+        wm.verify(0, getRequestedFor(urlEqualTo(TEST_PATH)).withHeader("Range", equalTo("bytes=0-29")));
+    }
+
+    private static void assertReads(RangeReader reader, long[][] ranges) {
+        List<RangeRequest> requests = batchOf(ranges);
+        assertContents(requests, counts(reader.readRanges(requests)));
+    }
+
+    private void verifyMultiRangeGets(int expected, String path) {
+        wm.verify(expected, getRequestedFor(urlEqualTo(path)).withHeader("Range", matching(MULTI_RANGE)));
+    }
+
+    /** The answer of a server ignoring the Range header. */
+    private static ResponseDefinitionBuilder wholeObject() {
+        return aResponse()
+                .withStatus(200)
+                .withHeader("Content-Type", "application/octet-stream")
+                .withBody(slice(0, 1_000));
+    }
+
+    private static ResponseDefinitionBuilder singleRange(long offset, int length) {
+        long last = offset + length - 1;
+        return aResponse()
+                .withStatus(206)
+                .withHeader("Content-Type", "application/octet-stream")
+                .withHeader("Content-Range", "bytes " + offset + "-" + last + "/" + FILE_SIZE)
+                .withBody(slice(offset, length));
+    }
+
+    private void stubEachRangeOfTheTwoGroups() {
+        for (long[] range : TWO_GROUPS) {
+            stubSingleRangeGet(range[0], (int) range[1]);
+        }
     }
 
     private void stubSingleRangeGets() {
-        stubSingleRangeGet(0, 100);
-        stubSingleRangeGet(600_000, 200);
+        stubSingleRangeGets(TEST_PATH);
+    }
+
+    private void stubSingleRangeGets(String path) {
+        stubSingleRangeGet(path, 0, 100);
+        stubSingleRangeGet(path, 600_000, 200);
     }
 
     private void stubSingleRangeGet(long offset, int length) {
+        stubSingleRangeGet(TEST_PATH, offset, length);
+    }
+
+    private void stubSingleRangeGet(String path, long offset, int length) {
         long last = offset + length - 1;
-        wm.stubFor(get(urlEqualTo(TEST_PATH))
-                .withHeader("Range", equalTo("bytes=" + offset + "-" + last))
-                .willReturn(aResponse()
-                        .withStatus(206)
-                        .withHeader("Content-Type", "application/octet-stream")
-                        .withHeader("Content-Range", "bytes " + offset + "-" + last + "/" + FILE_SIZE)
-                        .withBody(slice(offset, length))));
+        stubRangeGet(path, "bytes=" + offset + "-" + last, singleRange(offset, length));
+    }
+
+    private void stubRangeGet(String path, String rangeHeader, ResponseDefinitionBuilder answer) {
+        wm.stubFor(rangeGet(path, rangeHeader, answer));
+    }
+
+    private static MappingBuilder rangeGet(String path, String rangeHeader, ResponseDefinitionBuilder answer) {
+        return get(urlEqualTo(path)).withHeader("Range", equalTo(rangeHeader)).willReturn(answer);
     }
 
     private void stubUnsatisfiableSingleRangeGet(long offset, int length) {
@@ -1058,20 +1390,34 @@ class HttpRangeReaderMultiRangeTest {
     }
 
     private void stubTheTwoRanges(ResponseDefinitionBuilder answer) {
-        wm.stubFor(get(urlEqualTo(TEST_PATH))
-                .withHeader("Range", equalTo("bytes=0-99,600000-600199"))
-                .willReturn(answer));
+        stubTheTwoRanges(TEST_PATH, answer);
+    }
+
+    private void stubTheTwoRanges(String path, ResponseDefinitionBuilder answer) {
+        stubRangeGet(path, "bytes=0-99,600000-600199", answer);
     }
 
     /** The server of a test, with one request in flight. A read left waiting for the permit fails after 5 seconds. */
     private static HttpOrigin originWithOnePermit() {
-        return new HttpOrigin("http://localhost", new HttpClientSettings(1, Duration.ofSeconds(5)));
+        return originWithOnePermit(System::nanoTime);
+    }
+
+    private static HttpOrigin originWithOnePermit(LongSupplier clock) {
+        return new HttpOrigin("http://localhost", new HttpClientSettings(1, Duration.ofSeconds(5)), clock);
     }
 
     private HttpRangeReader readerUnder(HttpOrigin origin) {
-        URI uri = URI.create("http://localhost:" + wm.getPort() + TEST_PATH);
+        return readerUnder(origin, BatchSettings.httpDefaults());
+    }
+
+    private HttpRangeReader readerUnder(HttpOrigin origin, BatchSettings settings) {
         HttpClient client = HttpClient.newHttpClient();
-        return new HttpRangeReader(uri, client, HttpAuthentication.NONE, BatchSettings.httpDefaults(), origin);
+        return new HttpRangeReader(uriOf(TEST_PATH), client, HttpAuthentication.NONE, settings, origin);
+    }
+
+    private HttpRangeReader readerWith(BatchSettings settings) {
+        HttpClient client = HttpClient.newHttpClient();
+        return new HttpRangeReader(uriOf(TEST_PATH), client, HttpAuthentication.NONE, settings);
     }
 
     /**
@@ -1094,8 +1440,8 @@ class HttpRangeReaderMultiRangeTest {
     }
 
     /**
-     * Holds the responses of the stubs naming it until a stub with the {@value #RELEASE} parameter is matched, letting
-     * a test pick the last one answered of two concurrent requests.
+     * Holds the responses of the stubs naming it until a stub with the {@value #RELEASE} parameter is matched, or until
+     * the test releases them. A test picks this way the last one answered of two concurrent requests.
      */
     private static final class HoldUntilReleased implements ResponseDefinitionTransformerV2 {
         static final String NAME = "hold-until-released";
@@ -1117,11 +1463,15 @@ class HttpRangeReaderMultiRangeTest {
         public ResponseDefinition transform(ServeEvent serveEvent) {
             boolean release = serveEvent.getTransformerParameters().getBoolean(RELEASE, false);
             if (release) {
-                released.countDown();
+                release();
             } else {
                 awaitRelease();
             }
             return serveEvent.getResponseDefinition();
+        }
+
+        void release() {
+            released.countDown();
         }
 
         private void awaitRelease() {

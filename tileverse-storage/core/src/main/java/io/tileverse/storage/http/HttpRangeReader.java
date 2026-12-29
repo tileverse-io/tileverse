@@ -286,11 +286,11 @@ final class HttpRangeReader extends AbstractRangeReader implements RangeReader {
      * may have more GETs in flight than the first one (see {@link #maxConcurrentFetches()}). The pieces stay as they
      * were cut for the first round.
      *
-     * <p>A refusal is a 200, or a single-range 206 leaving out bytes of the group before the end of the object. The
-     * readers of the process remember it for an hour, and their batches send one GET per fetch. If the server answered
-     * a multi-range GET before, the refusal counts for this file alone. Otherwise it counts for the whole server (see
-     * {@link MultiRangeSupport}). Some servers support multi-range GETs for a part of their files. If a file without
-     * them is read first, the other files are read without them too until the hour ends.
+     * <p>A refusal is a 200, a 400, or a single-range 206 leaving out bytes of the group before the end of the object.
+     * The readers of the process remember it for an hour, and their batches send one GET per fetch. If the server
+     * answered a multi-range GET before, the refusal counts for this file alone. Otherwise it counts for the whole
+     * server (see {@link MultiRangeSupport}). Some servers support multi-range GETs for a part of their files. If a
+     * file without them is read first, the other files are read without them too until the hour ends.
      *
      * <p>Fetches starting at or past the end of the object report 0 bytes. Some servers ignore such ranges and answer
      * 200 with the whole object. If all the fetches of a group start at or past the end, the 200 is no refusal. The end
@@ -435,6 +435,8 @@ final class HttpRangeReader extends AbstractRangeReader implements RangeReader {
             switch (statusCode) {
                 case 206 -> routePartialContent(response, answer, requests, counts);
                 case 200 -> routeWholeObject(response, answer);
+                // if the request is wrong for another reason, the GETs of the second round fail with it
+                case 400 -> rememberRefusal(response);
                 // a server may reject the whole set of ranges for a single one past the end
                 case 416 -> answer.rangesNotSatisfiable(objectSizeAfter416(response));
                 default -> throw statusFailure(statusCode);

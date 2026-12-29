@@ -845,6 +845,28 @@ class HttpRangeReaderMultiRangeTest {
         }
     }
 
+    // Cloudflare R2 answers a multi-range GET this way
+    @Test
+    void badRequestIsARefusal() {
+        stubTheTwoRanges(aResponse().withStatus(400).withBody("<!doctype html>"));
+        stubSingleRangeGets();
+
+        assertReads(reader, TWO_RANGES);
+        assertReads(reader, TWO_RANGES);
+
+        verifyMultiRangeGets(1, TEST_PATH);
+    }
+
+    @Test
+    void badRequestToOneRangeFailsTheBatch() {
+        wm.stubFor(get(urlEqualTo(TEST_PATH)).willReturn(aResponse().withStatus(400)));
+        List<RangeRequest> requests = batchOf(TWO_RANGES);
+
+        assertThatThrownBy(() -> reader.readRanges(requests))
+                .isInstanceOf(StorageException.class)
+                .hasMessageContaining("status code: 400");
+    }
+
     @Test
     void refusalIsKnownToOtherReaders() throws IOException {
         stubTheTwoRanges(TEST_PATH, wholeObject());
@@ -1600,6 +1622,7 @@ class HttpRangeReaderMultiRangeTest {
     static Stream<Arguments> answersLeavingRangesOut() throws IOException {
         return Stream.of(
                 Arguments.argumentSet("200", aResponse().withStatus(200).withBody(slice(0, 1000))),
+                Arguments.argumentSet("400", aResponse().withStatus(400)),
                 Arguments.argumentSet(
                         "416", aResponse().withStatus(416).withHeader("Content-Range", "bytes */" + FILE_SIZE)),
                 Arguments.argumentSet(

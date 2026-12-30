@@ -93,11 +93,11 @@ With `SPARSE_OK=TRUE`, GDAL leaves out the tiles holding only nodata. The module
 
 | Cache | Holds | Setting |
 | :--- | :--- | :--- |
-| `tileverse-cog-layout` | the directories of the objects read, with their tag values | `io.tileverse.cache.metadata.max-size`, shared with the other metadata caches of the process |
+| `tileverse-cog-layout` | the directories of the objects read, with their tag values | `io.tileverse.cache.metadata.max-size` and `io.tileverse.cache.metadata.expire-after-access`, shared with the other metadata caches of the process |
 | `tileverse-cog-tile-index` | the chunks of the tile index arrays read for the windows of those objects | same |
 | byte ranges of the tiles | kept by the storage, not by this module | `storage.caching.enabled` |
 
-The two metadata caches are partitions of the metadata pool of the shared Tileverse `CacheManager`. Their entries are kept under the location, the version and the size of the object, and expire after thirty minutes without use. A replaced object has another version, and its directories are read again. An HTTP server refusing the metadata request gives no version: the size alone then tells a replaced object apart. `CogCaches.clearAll()` empties the caches of the shared `CacheManager`, including the caches of other modules.
+The two metadata caches are partitions of the metadata pool of the shared Tileverse `CacheManager`. Their entries are kept under the location, the version and the size of the object. They stay until the pool needs their room, unless the expiry is set. A replaced object has another version, and its directories are read again. An HTTP server refusing the metadata request gives no version: the size alone then tells a replaced object apart. `CogCaches.clearAll()` empties the caches of the shared `CacheManager`, including the caches of other modules.
 
 ## Reads
 

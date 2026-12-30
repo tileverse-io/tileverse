@@ -12,6 +12,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.github.benmanes.caffeine.cache.Policy;
 import java.time.Duration;
+import java.time.temporal.ChronoUnit;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
@@ -20,6 +21,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
@@ -36,6 +39,8 @@ class CaffeineCacheManagerTest {
 
     private final PartitionSpec<String, String> spec =
             new PartitionSpec<>((key, value) -> value.length(), Duration.ofMinutes(1));
+
+    private final PartitionSpec<String, String> withoutExpiry = new PartitionSpec<>((key, value) -> value.length());
 
     private final CaffeineCacheManager manager = new CaffeineCacheManager(BUDGETS, nanos::get);
 
@@ -74,7 +79,8 @@ class CaffeineCacheManagerTest {
             }
             return BUDGETS;
         };
-        CaffeineCacheManager lazy = new CaffeineCacheManager(failingOnce, nanos::get, Runnable::run);
+        CaffeineCacheManager lazy =
+                new CaffeineCacheManager(failingOnce, CacheSettings.ofProcess(), nanos::get, Runnable::run);
         int readsAtCreation = reads.get();
 
         assertThatThrownBy(() -> lazy.partition(DATA, "a", spec)).isInstanceOf(IllegalArgumentException.class);
@@ -83,6 +89,24 @@ class CaffeineCacheManagerTest {
         assertThat(readsAtCreation).isZero();
         assertThat(reads).hasValue(2);
         assertThat(a.get("k", key -> "v")).isEqualTo("v");
+    }
+
+    @Test
+    void eachPoolGetsItsExpiry() {
+        Map<String, String> properties = Map.of(
+                CacheSettings.DATA_EXPIRE_AFTER_ACCESS, "5m",
+                CacheSettings.METADATA_EXPIRE_AFTER_ACCESS, "2h");
+        CacheSettings settings = new CacheSettings(properties::get, variable -> null, 1_000L);
+        CaffeineCacheManager expiring = new CaffeineCacheManager(() -> BUDGETS, settings, nanos::get, Runnable::run);
+        Cache<String, String> data = expiring.partition(DATA, "a", withoutExpiry);
+        Cache<String, String> metadata = expiring.partition(METADATA, "b", withoutExpiry);
+        data.get("k", key -> "v");
+        metadata.get("k", key -> "v");
+
+        nanos.addAndGet(Duration.ofMinutes(6).toNanos());
+
+        assertThat(data.getIfPresent("k")).isNull();
+        assertThat(metadata.getIfPresent("k")).isEqualTo("v");
     }
 
     // A sub-partition has no name of its own in the manager
@@ -210,6 +234,48 @@ class CaffeineCacheManagerTest {
             }
 
             assertThat(a.getIfPresent("k")).isNull();
+        }
+    }
+
+    @Nested
+    @Isolated("sets a system property of the process")
+    class ProcessSettings {
+
+        private static final String PROPERTY = CacheSettings.DATA_EXPIRE_AFTER_ACCESS;
+
+        @BeforeEach
+        void setExpiry() {
+            System.setProperty(PROPERTY, "7m");
+        }
+
+        @AfterEach
+        void clearExpiry() {
+            System.clearProperty(PROPERTY);
+        }
+
+        @Test
+        void managerReadsExpiry() {
+            CaffeineCacheManager ofProcess = new CaffeineCacheManager();
+            ofProcess.partition(DATA, "a", withoutExpiry).get("k", key -> "v");
+
+            assertThat(expiryOfOnlyEntry(ofProcess.getNativeCache(DATA_POOL))).isEqualTo(Duration.ofMinutes(7));
+        }
+
+        @Test
+        void foreignManagerReadsExpiry() {
+            MapCacheManager foreign = new MapCacheManager();
+            foreign.partition(DATA, "a", withoutExpiry).get("k", key -> "v");
+
+            assertThat(expiryOfOnlyEntry(foreign.nativeCache(DATA_POOL))).isEqualTo(Duration.ofMinutes(7));
+        }
+
+        private static Duration expiryOfOnlyEntry(com.github.benmanes.caffeine.cache.Cache<Object, Object> pool) {
+            Object key = pool.asMap().keySet().iterator().next();
+            Policy.VarExpiration<Object, Object> expiry =
+                    pool.policy().expireVariably().orElseThrow();
+            Duration remaining = expiry.getExpiresAfter(key).orElseThrow();
+            // The time left counts from the last access, some milliseconds ago
+            return remaining.plusSeconds(30).truncatedTo(ChronoUnit.MINUTES);
         }
     }
 

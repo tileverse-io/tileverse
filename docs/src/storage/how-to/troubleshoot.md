@@ -104,7 +104,7 @@ Each remote read pays a round trip. Cache the reads, with `CachingRangeReader.of
 
 ### Memory and the cache
 
-The byte-range cache shares the data pool budget, set by `io.tileverse.cache.data.max-size`, with the decoded vector tiles. An entry expires after 5 minutes without access. [Caching Layers](configure.md#caching-layers) describes the pools and their settings. The cache stays empty until readers are wrapped in a `CachingRangeReader` or `storage.caching.enabled` is set.
+The byte-range cache shares the data pool budget, set by `io.tileverse.cache.data.max-size`, with the decoded vector tiles. An idle pool keeps the memory it took. To give it back after a quiet period, set `io.tileverse.cache.data.expire-after-access`, for example to `30m`. [Caching Layers](configure.md#caching-layers) describes the pools and their settings. The cache stays empty until readers are wrapped in a `CachingRangeReader` or `storage.caching.enabled` is set.
 
 - Each `CacheManager.newInstance()` has its own two cache pools, with their own budgets. Readers built without an explicit manager share the default one: keep it that way.
 - A job reading a file front to back gains nothing from the cache, and fills it with bytes read once. Use the reader returned by `Storage.openRangeReader` directly.
@@ -112,7 +112,7 @@ The byte-range cache shares the data pool budget, set by `io.tileverse.cache.dat
 
 ### Low cache hit rate
 
-The cache keys on the exact `(offset, length)` of a read. Two reads share an entry only when they ask for the same range, or when they fall in the same block of a block-aligned region. An entry unused for 5 minutes expires, which alone lowers a hit rate measured across idle periods.
+The cache keys on the exact `(offset, length)` of a read. Two reads share an entry only when they ask for the same range, or when they fall in the same block of a block-aligned region. With `io.tileverse.cache.data.expire-after-access` set, unused entries expire, which alone lowers a hit rate measured across idle periods.
 
 ```java
 import io.tileverse.cache.CacheStats;

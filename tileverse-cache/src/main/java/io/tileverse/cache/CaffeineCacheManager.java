@@ -8,6 +8,7 @@ package io.tileverse.cache;
 import static java.util.Objects.requireNonNull;
 
 import com.github.benmanes.caffeine.cache.Ticker;
+import java.time.Duration;
 import java.util.Collection;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -33,6 +34,8 @@ public class CaffeineCacheManager implements CacheManager {
 
     private final Supplier<CacheBudgets> budgets;
 
+    private final CacheSettings settings;
+
     private final Ticker ticker;
 
     private final Executor executor;
@@ -42,32 +45,39 @@ public class CaffeineCacheManager implements CacheManager {
      * created: an invalid setting fails that call, and not the creation of the default manager.
      */
     public CaffeineCacheManager() {
-        this(CacheBudgets::fromSettings, Ticker.systemTicker(), CaffeineCache.maintenanceExecutor());
+        this(
+                CacheBudgets::fromSettings,
+                CacheSettings.ofProcess(),
+                Ticker.systemTicker(),
+                CaffeineCache.maintenanceExecutor());
     }
 
-    /** Creates a manager with the given budgets. */
+    /** Creates a manager with the given budgets. The expiry of the pools comes from the settings of the process. */
     public CaffeineCacheManager(CacheBudgets budgets) {
-        this(fixed(budgets), Ticker.systemTicker(), CaffeineCache.maintenanceExecutor());
+        this(fixed(budgets), CacheSettings.ofProcess(), Ticker.systemTicker(), CaffeineCache.maintenanceExecutor());
     }
 
     /**
      * Creates a manager with the given budgets and clock, for tests and embedders with their own clock. The pools run
      * their maintenance on the calling threads. The system scheduler of Caffeine still triggers the cleanup of expired
-     * entries, and that cleanup runs on the thread of the scheduler.
+     * entries, and that cleanup runs on the thread of the scheduler. The expiry of the pools comes from the settings of
+     * the process.
      */
     public CaffeineCacheManager(CacheBudgets budgets, Ticker ticker) {
-        this(fixed(budgets), ticker, Runnable::run);
+        this(fixed(budgets), CacheSettings.ofProcess(), ticker, Runnable::run);
     }
 
     /**
      * Creates a manager.
      *
      * @param budgets read each time a pool is created
+     * @param settings the source of the expiry of the pools, read each time a pool is created
      * @param ticker the clock of the pools
      * @param executor runs the maintenance of the pools
      */
-    CaffeineCacheManager(Supplier<CacheBudgets> budgets, Ticker ticker, Executor executor) {
+    CaffeineCacheManager(Supplier<CacheBudgets> budgets, CacheSettings settings, Ticker ticker, Executor executor) {
         this.budgets = requireNonNull(budgets, "budgets");
+        this.settings = requireNonNull(settings, "settings");
         this.ticker = requireNonNull(ticker, "ticker");
         this.executor = requireNonNull(executor, "executor");
     }
@@ -98,13 +108,14 @@ public class CaffeineCacheManager implements CacheManager {
 
     /**
      * Returns the partition {@code name} of {@code pool}, registering it with {@code spec} the first time. The pool has
-     * the budget, the clock and the executor of this manager. The partition is a cache of this manager under its name.
+     * the budget, the expiry, the clock and the executor of this manager. The partition is a cache of this manager
+     * under its name.
      *
      * <p>Looking up a known name takes no lock: consumers register their partitions each time they use them.
      *
      * @throws IllegalStateException if {@code name} is registered with another spec, or if it is the name of a private
      *     cache, of a pool or of a partition of the other pool
-     * @throws IllegalArgumentException if a setting of the budgets holds an invalid size
+     * @throws IllegalArgumentException if a setting of the pool holds an invalid value
      */
     @Override
     public <K, V> Cache<K, V> partition(CachePool pool, String name, PartitionSpec<K, V> spec) {
@@ -139,10 +150,11 @@ public class CaffeineCacheManager implements CacheManager {
         return (PoolCache) caches.computeIfAbsent(pool.cacheName(), name -> newPool(pool));
     }
 
-    /** Creates a pool. A failed read of the budgets leaves no pool in the map, and the next call reads them again. */
+    /** Creates a pool. A failed read of the settings leaves no pool in the map, and the next call reads them again. */
     private PoolCache newPool(CachePool pool) {
         CacheBudgets poolBudgets = budgets.get();
-        return PoolCache.create(pool, poolBudgets.of(pool), ticker, executor);
+        Duration expireAfterAccess = settings.expireAfterAccess(pool);
+        return PoolCache.create(pool, poolBudgets.of(pool), expireAfterAccess, ticker, executor);
     }
 
     /**

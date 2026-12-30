@@ -23,6 +23,14 @@ Each deprecated class extends its replacement. The deprecated `SeekableByteChann
 
 `RangeReaderReadableByteChannel` and `RangeReaderSeekableByteChannel` stay in `io.tileverse.storage.adapters`.
 
+## Cached entries stay until the pool is full
+
+In 2.1 an unused entry left the caches after a fixed time: 5 minutes for the byte ranges, 10 minutes for the PMTiles directories and the VersaTiles tile indexes. They stay until their pool needs the room, and an idle process keeps up to the size of both pools, 30% of the heap by default. `io.tileverse.cache.data.expire-after-access` and `io.tileverse.cache.metadata.expire-after-access` set an expiry for each pool: `5m` and `10m` keep the times of 2.1. The decoded vector tiles still expire after 10 seconds.
+
+If the files of a source without a version are replaced in place, as on an HTTP server that rejects `HEAD`, close their readers, clear the caches and open the files again. [Caching Layers](configure.md#caching-layers) lists the steps.
+
+In a `PartitionSpec`, `expireAfterAccess` may be `null`. The partition then takes the expiry of its pool, as with the new constructor `PartitionSpec(Weigher)`.
+
 ## HTTP requests in flight
 
 A process sends at most 50 range requests at once to one HTTP server, and the other reads wait for their turn. 2.1 had no limit. An application reading more than 50 ranges at once from an HTTP/1.1 server can raise `io.tileverse.storage.http-client.max-concurrency`. For an HTTP/2 server, keep it below the number of streams allowed by the server. A waiting read fails with a `TransientStorageException` when the server sends no byte for 30 seconds. [System Properties](configure.md#system-properties) lists the settings.

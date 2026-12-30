@@ -18,7 +18,6 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
-import java.time.Duration;
 import java.util.Objects;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
@@ -35,13 +34,10 @@ class DirectoryCache {
 
     private static final String SHARED_CACHE_NAME = "tileverse-pmtiles-directory-cache";
 
-    private static final Duration EXPIRE_AFTER_ACCESS = Duration.ofMinutes(10);
-
     /**
      * A constant: registering the partition again requires an equal spec, and the pool compares weighers by identity.
      */
-    private static final PartitionSpec<ByteRange, PMTilesDirectory> SPEC =
-            new PartitionSpec<>(DirectoryCache::weigh, EXPIRE_AFTER_ACCESS);
+    private static final PartitionSpec<ByteRange, PMTilesDirectory> SPEC = new PartitionSpec<>(DirectoryCache::weigh);
 
     @Nullable
     private CacheManager cacheManager;

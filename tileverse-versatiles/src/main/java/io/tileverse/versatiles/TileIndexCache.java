@@ -14,7 +14,6 @@ import io.tileverse.cache.PartitionSpec;
 import io.tileverse.storage.RangeReader;
 import java.io.IOException;
 import java.io.UncheckedIOException;
-import java.time.Duration;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 
@@ -33,13 +32,11 @@ final class TileIndexCache {
 
     private static final String SHARED_CACHE_NAME = "tileverse-versatiles-tile-index-cache";
 
-    private static final Duration EXPIRE_AFTER_ACCESS = Duration.ofMinutes(10);
-
     /**
      * A constant: registering the partition again requires an equal spec, and the pool compares weighers by identity.
      */
     private static final PartitionSpec<BlockIndexEntry, TileIndexBlob> SPEC =
-            new PartitionSpec<>(TileIndexCache::weigh, EXPIRE_AFTER_ACCESS);
+            new PartitionSpec<>(TileIndexCache::weigh);
 
     /** Approximate heap overhead of a cache entry: the key record, the tile index object, and the array header. */
     private static final int ENTRY_OVERHEAD_BYTES = 128;

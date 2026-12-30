@@ -14,7 +14,6 @@ import io.tileverse.cache.CacheStats;
 import io.tileverse.cache.PartitionSpec;
 import io.tileverse.io.ByteRange;
 import java.nio.ByteBuffer;
-import java.time.Duration;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 
@@ -29,13 +28,10 @@ class ByteRangeCache {
 
     static final String SHARED_CACHE_NAME = "tileverse-storage-cache";
 
-    static final Duration EXPIRE_AFTER_ACCESS = Duration.ofMinutes(5);
-
     /**
      * A constant: registering the partition again requires an equal spec, and the pool compares weighers by identity.
      */
-    private static final PartitionSpec<ByteRange, ByteBuffer> SPEC =
-            new PartitionSpec<>(ByteRangeCache::weigh, EXPIRE_AFTER_ACCESS);
+    private static final PartitionSpec<ByteRange, ByteBuffer> SPEC = new PartitionSpec<>(ByteRangeCache::weigh);
 
     /**
      * The bypass counters of each partition. A manager returns the same partition object each time the partition is

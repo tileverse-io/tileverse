@@ -51,6 +51,10 @@ public class VectorTileCache {
 
     private static final String SHARED_CACHE_NAME = "tileverse-vectortile-cache";
 
+    /**
+     * Set here and not by the setting of the pool: a decoded tile only serves the consecutive requests for its layers,
+     * and takes several times the memory of its encoded bytes.
+     */
     private static final Duration EXPIRE_AFTER_ACCESS = Duration.ofSeconds(10);
 
     /**

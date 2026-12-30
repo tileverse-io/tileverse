@@ -39,13 +39,15 @@ class PoolCacheTest {
 
     private final AtomicLong nanos = new AtomicLong();
 
-    private final PoolCache pool = PoolCache.create(CachePool.DATA, 1_000L, nanos::get, Runnable::run);
+    private final PoolCache pool = newPool(1_000L, CacheSettings.NEVER);
 
     private final PartitionSpec<String, String> lengthWeigher =
             new PartitionSpec<>((key, value) -> value.length(), Duration.ofSeconds(10));
 
     private final PartitionSpec<String, String> tenEach =
             new PartitionSpec<>((key, value) -> 10, Duration.ofMinutes(1));
+
+    private final PartitionSpec<String, String> withoutExpiry = new PartitionSpec<>((key, value) -> value.length());
 
     @Test
     void samePartitionNameSameInstance() {
@@ -124,8 +126,64 @@ class PoolCacheTest {
     }
 
     @Test
+    void expiryOfPoolApplies() {
+        PoolCache expiring = newPool(1_000L, Duration.ofSeconds(30));
+        Cache<String, String> a = expiring.partition("a", withoutExpiry);
+        a.get("k", key -> "v");
+
+        nanos.addAndGet(Duration.ofSeconds(29).toNanos());
+        String beforeExpiry = a.getIfPresent("k");
+        nanos.addAndGet(Duration.ofSeconds(31).toNanos());
+
+        assertThat(beforeExpiry).isEqualTo("v");
+        assertThat(a.getIfPresent("k")).isNull();
+    }
+
+    // The expiry of a partition wins over a shorter and over a longer one of the pool
+    @Test
+    void expiryOfPartitionWins() {
+        PoolCache expiring = newPool(1_000L, Duration.ofSeconds(30));
+        Cache<String, String> shorter = expiring.partition("a", lengthWeigher);
+        Cache<String, String> longer = expiring.partition("b", tenEach);
+        shorter.get("k", key -> "v");
+        longer.get("k", key -> "v");
+
+        nanos.addAndGet(Duration.ofSeconds(11).toNanos());
+        String shorterAfter11Seconds = shorter.getIfPresent("k");
+        nanos.addAndGet(Duration.ofSeconds(40).toNanos());
+
+        assertThat(shorterAfter11Seconds).isNull();
+        assertThat(longer.getIfPresent("k")).isEqualTo("v");
+    }
+
+    @Test
+    void entriesStayWithoutExpiry() {
+        Cache<String, String> a = pool.partition("a", withoutExpiry);
+        a.get("k", key -> "v");
+
+        nanos.addAndGet(Duration.ofDays(365).toNanos());
+        pool.getNativeCache().cleanUp();
+
+        assertThat(a.getIfPresent("k")).isEqualTo("v");
+    }
+
+    @Test
+    void fullPoolEvictsWithoutExpiry() {
+        PoolCache small = newPool(100L, CacheSettings.NEVER);
+        Cache<String, String> a = small.partition("a", withoutExpiry);
+        String sixtyChars = "x".repeat(60);
+
+        a.get("k", key -> sixtyChars);
+        a.get("j", key -> sixtyChars);
+        small.getNativeCache().cleanUp();
+
+        assertThat(a.stats().evictionCount()).isEqualTo(1);
+        assertThat(weightedSize(small)).hasValue(60);
+    }
+
+    @Test
     void evictionCrossesPartitions() {
-        PoolCache small = PoolCache.create(CachePool.DATA, 100L, nanos::get, Runnable::run);
+        PoolCache small = newPool(100L, CacheSettings.NEVER);
         Cache<String, String> a = small.partition("a", lengthWeigher);
         Cache<String, String> b = small.partition("b", lengthWeigher);
         String sixtyChars = "x".repeat(60);
@@ -256,6 +314,10 @@ class PoolCacheTest {
         partition.getIfPresentQuietly("k");
         partition.getIfPresentQuietly("absent");
         return afterLoad;
+    }
+
+    private PoolCache newPool(long maximumWeight, Duration expireAfterAccess) {
+        return PoolCache.create(CachePool.DATA, maximumWeight, expireAfterAccess, nanos::get, Runnable::run);
     }
 
     private static OptionalLong weightedSize(PoolCache pool) {

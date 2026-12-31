@@ -28,9 +28,11 @@ import org.jspecify.annotations.Nullable;
 /**
  * One Caffeine cache with one budget of heap bytes, split into named partitions.
  *
- * <p>Each partition has its own weigher, expiry and statistics. The entries of the partitions compete for the same
- * budget, and eviction picks its victims across partitions. A partition can be split into sub-partitions, for example
- * one per source.
+ * <p>Each partition has its own weigher and statistics. The entries of the partitions compete for the same budget, and
+ * eviction picks its victims across partitions. A partition can be split into sub-partitions, for example one per
+ * source.
+ *
+ * <p>An unused entry expires after the time set for the pool, unless the spec of its partition sets another.
  *
  * <p>The Caffeine cache is asynchronous. A partition installs a pending future for a key and loads the value outside
  * the locks of the pool. The pool itself is a {@link CaffeineCache} over the synchronous view of that cache, and its
@@ -64,23 +66,27 @@ public final class PoolCache extends CaffeineCache<PoolKey, Object> {
      * package.
      *
      * @param maximumWeight the budget of the pool, in bytes
+     * @param expireAfterAccess how long an unused entry stays in a partition without an expiry of its own
      */
-    static PoolCache create(CachePool pool, long maximumWeight) {
-        return create(pool, maximumWeight, Ticker.systemTicker(), maintenanceExecutor());
+    static PoolCache create(CachePool pool, long maximumWeight, Duration expireAfterAccess) {
+        return create(pool, maximumWeight, expireAfterAccess, Ticker.systemTicker(), maintenanceExecutor());
     }
 
     /**
      * Creates a pool.
      *
      * @param maximumWeight the budget of the pool, in bytes
+     * @param expireAfterAccess how long an unused entry stays in a partition without an expiry of its own
      * @param ticker the clock of expiry and of load times
      * @param executor runs eviction and removal notifications
      */
-    static PoolCache create(CachePool pool, long maximumWeight, Ticker ticker, Executor executor) {
+    static PoolCache create(
+            CachePool pool, long maximumWeight, Duration expireAfterAccess, Ticker ticker, Executor executor) {
         requireNonNull(pool, "pool");
+        requireNonNull(expireAfterAccess, "expireAfterAccess");
         requireNonNull(ticker, "ticker");
         requireNonNull(executor, "executor");
-        PartitionRegistry partitions = new PartitionRegistry();
+        PartitionRegistry partitions = new PartitionRegistry(expireAfterAccess);
         AsyncCache<PoolKey, Object> asyncCache = buildAsyncCache(partitions, maximumWeight, ticker, executor);
         return new PoolCache(pool, asyncCache, partitions, ticker);
     }
@@ -165,6 +171,12 @@ public final class PoolCache extends CaffeineCache<PoolKey, Object> {
 
         private final Map<Long, Partition<?, ?>> byId = new ConcurrentHashMap<>();
 
+        private final Duration poolExpiry;
+
+        PartitionRegistry(Duration poolExpiry) {
+            this.poolExpiry = poolExpiry;
+        }
+
         /**
          * Registers a partition. Looking up a known name takes no lock: consumers register their partitions each time
          * they use them.
@@ -214,8 +226,10 @@ public final class PoolCache extends CaffeineCache<PoolKey, Object> {
             return partitionOf(key).weigh(key, value);
         }
 
+        /** Returns the expiry of the partition of {@code key}, or the expiry of the pool if the partition has none. */
         Duration expireAfterAccess(PoolKey key) {
-            return partitionOf(key).spec().expireAfterAccess();
+            Duration partitionExpiry = partitionOf(key).spec().expireAfterAccess();
+            return partitionExpiry == null ? poolExpiry : partitionExpiry;
         }
 
         /**

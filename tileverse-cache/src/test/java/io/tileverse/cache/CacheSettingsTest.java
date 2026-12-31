@@ -5,12 +5,15 @@
  */
 package io.tileverse.cache;
 
+import static io.tileverse.cache.CacheSettings.DATA_EXPIRE_AFTER_ACCESS;
 import static io.tileverse.cache.CacheSettings.DATA_MAX_READ_SIZE;
 import static io.tileverse.cache.CacheSettings.DATA_MAX_SIZE;
 import static io.tileverse.cache.CacheSettings.METADATA_MAX_SIZE;
+import static io.tileverse.cache.CacheSettings.NEVER;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.stream.Stream;
@@ -131,6 +134,59 @@ class CacheSettingsTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("system property " + DATA_MAX_READ_SIZE)
                 .hasMessageContaining("10%");
+    }
+
+    @Test
+    void entriesNeverExpireByDefault() {
+        assertThat(settings.expireAfterAccess(CachePool.DATA)).isEqualTo(NEVER);
+        assertThat(settings.expireAfterAccess(CachePool.METADATA)).isEqualTo(NEVER);
+    }
+
+    @Test
+    void eachPoolHasItsExpiry() {
+        properties.put(DATA_EXPIRE_AFTER_ACCESS, "5m");
+        environment.put("IO_TILEVERSE_CACHE_METADATA_EXPIREAFTERACCESS", "2h");
+
+        assertThat(settings.expireAfterAccess(CachePool.DATA)).isEqualTo(Duration.ofMinutes(5));
+        assertThat(settings.expireAfterAccess(CachePool.METADATA)).isEqualTo(Duration.ofHours(2));
+    }
+
+    @ParameterizedTest
+    @MethodSource("expiries")
+    void expiryFormats(String text, Duration expected) {
+        properties.put(DATA_EXPIRE_AFTER_ACCESS, text);
+
+        assertThat(settings.expireAfterAccess(CachePool.DATA)).isEqualTo(expected);
+    }
+
+    static Stream<Arguments> expiries() {
+        return Stream.of(
+                Arguments.of("PT30M", Duration.ofMinutes(30)),
+                Arguments.of("p1d", Duration.ofDays(1)),
+                Arguments.of("1500", Duration.ofMillis(1500)),
+                Arguments.of("500ms", Duration.ofMillis(500)),
+                Arguments.of("30S", Duration.ofSeconds(30)),
+                Arguments.of("30m", Duration.ofMinutes(30)),
+                Arguments.of("1d", Duration.ofDays(1)),
+                Arguments.of("none", NEVER),
+                Arguments.of(" None ", NEVER),
+                Arguments.of("200000d", NEVER));
+    }
+
+    @ParameterizedTest
+    @MethodSource("invalidExpiries")
+    void invalidExpiryRejected(String text) {
+        properties.put(DATA_EXPIRE_AFTER_ACCESS, text);
+
+        assertThatThrownBy(() -> settings.expireAfterAccess(CachePool.DATA))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("system property " + DATA_EXPIRE_AFTER_ACCESS)
+                .hasMessageContaining("'" + text + "'")
+                .hasMessageContaining("or none");
+    }
+
+    static Stream<String> invalidExpiries() {
+        return Stream.of("0", "0s", "PT0S", "-5m", "PT-5M", "5 minutes", "5w", "never", "P", "99999999999999999999d");
     }
 
     @Test

@@ -23,26 +23,37 @@ The cache stores exactly the `(offset, length)` ranges requested from it. The in
 - The data pool holds data: the byte ranges cached by `CachingRangeReader` and the tiles decoded by the vector tile stores.
 - The metadata pool holds the indexes for finding that data: PMTiles directories and VersaTiles tile indexes. Other libraries can add their own caches to it.
 
-The caches in a pool share its budget, counted in bytes. When a pool is full, Caffeine evicts entries from any of its caches, keeping the ones used often and recently. Two settings set the size of the pools, and a third sets the largest read kept by the byte-range cache. Each setting is read from its system property, then from its environment variable, and otherwise takes its default:
+The caches in a pool share its budget, counted in bytes. When a pool is full, Caffeine evicts entries from any of its caches, keeping the ones used often and recently. Each pool has a setting for its size and another for the expiry of its entries. One more sets the largest read kept by the byte-range cache. Each setting is read from its system property, then from its environment variable, and otherwise takes its default:
 
 | Property | Environment variable | Default | Meaning |
 | :--- | :--- | :--- | :--- |
 | `io.tileverse.cache.data.max-size` | `IO_TILEVERSE_CACHE_DATA_MAXSIZE` | `20%` | Budget of the data pool |
 | `io.tileverse.cache.metadata.max-size` | `IO_TILEVERSE_CACHE_METADATA_MAXSIZE` | `10%` | Budget of the metadata pool |
+| `io.tileverse.cache.data.expire-after-access` | `IO_TILEVERSE_CACHE_DATA_EXPIREAFTERACCESS` | `none` | How long an unused entry stays in the data pool |
+| `io.tileverse.cache.metadata.expire-after-access` | `IO_TILEVERSE_CACHE_METADATA_EXPIREAFTERACCESS` | `none` | How long an unused entry stays in the metadata pool |
 | `io.tileverse.cache.data.max-read-size` | `IO_TILEVERSE_CACHE_DATA_MAXREADSIZE` | `16M` | Largest read kept by the byte-range cache, as a byte count |
 
-A size is either a percentage of the maximum heap, from `0%` to `100%`, or a byte count. A byte count is an integer with an optional unit `K`, `M` or `G`, in powers of 1024, optionally followed by `B` or `iB`: `512M`, `1GiB` and `4096` are byte counts. Units are case-insensitive. A budget of `0` or `0%` disables the pool. The two pool settings are read when the first pool is created, and `max-read-size` when the first `CachingRangeReader` is built without its own limit. An invalid value makes that call fail with an `IllegalArgumentException` that names the setting and the value.
+A size is either a percentage of the maximum heap, from `0%` to `100%`, or a byte count. A byte count is an integer with an optional unit `K`, `M` or `G`, in powers of 1024, optionally followed by `B` or `iB`: `512M`, `1GiB` and `4096` are byte counts. Units are case-insensitive. A budget of `0` or `0%` disables the pool. The settings of a pool are read when the pool is created, and `max-read-size` when the first `CachingRangeReader` is built without its own limit. An invalid value makes that call fail with an `IllegalArgumentException` that names the setting and the value.
 
-Each cache drops an entry after it goes unused for the time below. A background scheduler removes expired entries without waiting for the next access.
+By default an entry stays until its pool is full and needs the room. A server finds its data in memory after a quiet night, and an idle pool keeps the memory it took. With `expire-after-access`, the pool also drops the entries left unused for that time. The value is a positive duration, such as `30m` or `PT30M`, or `none`. A background scheduler removes expired entries without waiting for the next access.
 
-| Cache | Contents | Expires after unused for |
-| :--- | :--- | :--- |
-| `tileverse-storage-cache` | Byte ranges | 5 minutes |
-| `tileverse-vectortile-cache` | Decoded vector tiles | 10 seconds |
-| `tileverse-pmtiles-directory-cache` | PMTiles directories | 10 minutes |
-| `tileverse-versatiles-tile-index-cache` | VersaTiles tile indexes | 10 minutes |
+| Cache | Pool | Contents | Expires after unused for |
+| :--- | :--- | :--- | :--- |
+| `tileverse-storage-cache` | data | Byte ranges | `io.tileverse.cache.data.expire-after-access` |
+| `tileverse-vectortile-cache` | data | Decoded vector tiles | 10 seconds, whatever the setting |
+| `tileverse-pmtiles-directory-cache` | metadata | PMTiles directories | `io.tileverse.cache.metadata.expire-after-access` |
+| `tileverse-versatiles-tile-index-cache` | metadata | VersaTiles tile indexes | `io.tileverse.cache.metadata.expire-after-access` |
+| `tileverse-cog-layout`, `tileverse-cog-tile-index` | metadata | COG directories and tile indexes | `io.tileverse.cache.metadata.expire-after-access` |
 
 The caches key entries by source and, when it is known, by the version of the object. The version is the object's ETag, or its version id if it has no ETag, or else its size and last-modified time. A reader knows the version when it is opened from a listing or stat entry with `Storage.openRangeReader(StorageEntry.File)`, or opened with `Storage.openVersionedRangeReader(String)`. Archives opened with `PMTilesReader.open` or `VersatilesReader.open` know it too. These last three make one metadata request per open to get it. When an object is replaced, a reader opened with the new version does not see the data cached for the old one. Readers opened by key alone have no version and share one set of entries per source. If the storage cannot answer the metadata request, for example an HTTP server that rejects `HEAD`, the reader or the archive opens without a version.
+
+Without a version, the cache cannot tell that an object was replaced, and it serves the old bytes for as long as it keeps them. After replacing such an object:
+
+1. Close its readers, once their reads are done. A read ending after the next step can store the old bytes again.
+2. Call `invalidateAll()` on the `CacheManager` of those readers. It is `CacheManager.getDefault()` unless you set another one.
+3. Open the object again. An open archive keeps the header and the indexes read before.
+
+An expiry only limits how long unused bytes stay. Each read of an entry renews it, and the old bytes of a busy source never expire.
 
 If the uncached ranges of a read add up to more than `io.tileverse.cache.data.max-read-size`, the reader reads them directly into the caller's buffers and does not cache them. Ranges of that read already in the cache are still served from it. `CachingRangeReader.Builder.maxReadSize(long)` sets the limit for one reader, and `getBypassStats()` counts these reads and their bytes across the readers of a cache manager.
 
@@ -218,7 +229,7 @@ The executor behind batched fetches is shared by the whole JVM and picked once, 
 | `io.tileverse.storage.batch.executor` | Executor for batched fetches: `auto` (virtual threads on Java 24+, `pool` before), `virtual` or `pool` | `auto` |
 | `io.tileverse.storage.batch.pool.size` | Size of the `pool` executor | the larger of 8 and the processor count |
 
-The S3 connection pool, the HTTP backend and the cache pools take eight settings, each read from its system property and then from its environment variable:
+The S3 connection pool, the HTTP backend and the cache pools take ten settings, each read from its system property and then from its environment variable:
 
 | Property | Environment variable | Description | Default |
 | :--- | :--- | :--- | :--- |
@@ -229,6 +240,8 @@ The S3 connection pool, the HTTP backend and the cache pools take eight settings
 | `io.tileverse.storage.http-client.stalled-server-timeout` | `IO_TILEVERSE_STORAGE_HTTPCLIENT_STALLEDSERVERTIMEOUT` | How long an HTTP server may send no byte before the reads waiting for their turn fail | 30 seconds |
 | `io.tileverse.cache.data.max-size` | `IO_TILEVERSE_CACHE_DATA_MAXSIZE` | Budget of the data cache pool | `20%` |
 | `io.tileverse.cache.metadata.max-size` | `IO_TILEVERSE_CACHE_METADATA_MAXSIZE` | Budget of the metadata cache pool | `10%` |
+| `io.tileverse.cache.data.expire-after-access` | `IO_TILEVERSE_CACHE_DATA_EXPIREAFTERACCESS` | How long an unused entry stays in the data cache pool, or `none` | `none` |
+| `io.tileverse.cache.metadata.expire-after-access` | `IO_TILEVERSE_CACHE_METADATA_EXPIREAFTERACCESS` | How long an unused entry stays in the metadata cache pool, or `none` | `none` |
 | `io.tileverse.cache.data.max-read-size` | `IO_TILEVERSE_CACHE_DATA_MAXREADSIZE` | Largest read kept by the byte-range cache, as a byte count | `16M` |
 
 A duration reads as ISO-8601 (`PT30S`) or as a number and a unit (`30s`, `500ms`). [Caching Layers](#caching-layers) describes the cache pools and the format of a size.

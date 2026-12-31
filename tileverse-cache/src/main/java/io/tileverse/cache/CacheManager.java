@@ -57,14 +57,14 @@ public interface CacheManager {
      * <p>The pool is a cache of this manager under its reserved name, {@link CachePool#cacheName()}. The
      * {@link #invalidateAll()}, {@link #stats()} and {@link #getCacheNames()} of any implementation reach it, and
      * {@link #getCache(String, Supplier)} with a reserved name returns the pool. The default implementation reads the
-     * budget of the pool from the settings when the pool is first created. The {@code getCache} of the manager must
-     * return the instance built by the supplier, or the instance registered under that name before.
+     * budget and the expiry of the pool from the settings when the pool is first created. The {@code getCache} of the
+     * manager must return the instance built by the supplier, or the instance registered under that name before.
      *
      * <p>The entry count in the statistics of a partition can lag behind removals until the next maintenance of the
      * pool.
      *
      * @throws IllegalStateException if {@code name} is registered with another spec
-     * @throws IllegalArgumentException if a setting of the budgets holds an invalid size
+     * @throws IllegalArgumentException if a setting of the pool holds an invalid value
      */
     @NonNull
     default <K, V> Cache<K, V> partition(
@@ -74,7 +74,8 @@ public interface CacheManager {
     }
 
     private static PoolCache newPoolFromSettings(CachePool pool) {
-        CacheBudgets budgets = CacheBudgets.fromSettings();
-        return PoolCache.create(pool, budgets.of(pool));
+        CacheSettings settings = CacheSettings.ofProcess();
+        CacheBudgets budgets = CacheBudgets.fromSettings(settings);
+        return PoolCache.create(pool, budgets.of(pool), settings.expireAfterAccess(pool));
     }
 }

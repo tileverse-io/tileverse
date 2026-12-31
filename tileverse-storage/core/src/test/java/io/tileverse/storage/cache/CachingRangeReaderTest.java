@@ -389,7 +389,7 @@ class CachingRangeReaderTest {
     }
 
     @Test
-    void testExpireAfterAccess() throws IOException {
+    void idleRangesStayCached() throws IOException {
         AtomicLong nanos = new AtomicLong();
         CacheManager manager = new CaffeineCacheManager(new CacheBudgets(1_000_000, 0), nanos::get);
         CountingRangeReader delegate = new CountingRangeReader(RangeReaderTestSupport.fileReader(testFile));
@@ -397,18 +397,10 @@ class CachingRangeReaderTest {
         try (CachingRangeReader reader =
                 CachingRangeReader.builder(delegate).cacheManager(manager).build()) {
             reader.readRange(0, 100);
-            nanos.addAndGet(Duration.ofMinutes(4).toNanos());
-            reader.readRange(0, 100);
-            int readsAfterTheHit = delegate.getReadCount();
-            nanos.addAndGet(Duration.ofMinutes(5).plusNanos(1).toNanos());
+            nanos.addAndGet(Duration.ofDays(1).toNanos());
             reader.readRange(0, 100);
 
-            assertThat(readsAfterTheHit)
-                    .as("a hit 4 minutes after the last access")
-                    .isEqualTo(1);
-            assertThat(delegate.getReadCount())
-                    .as("a miss 5 minutes and 1 ns after the last access")
-                    .isEqualTo(2);
+            assertThat(delegate.getReadCount()).isEqualTo(1);
         }
     }
 

@@ -9,7 +9,6 @@ import io.tileverse.cache.Cache;
 import io.tileverse.cache.CacheManager;
 import io.tileverse.cache.CachePool;
 import io.tileverse.cache.PartitionSpec;
-import java.time.Duration;
 
 /**
  * The process-wide caches of the directories and tile indexes of the COG files read. They are two partitions of the
@@ -23,16 +22,15 @@ import java.time.Duration;
  *
  * <p>Both partitions draw on the budget of the metadata pool, shared with the Parquet footers and the PMTiles
  * directories of the process. The budget is set with {@code io.tileverse.cache.metadata.max-size}, 10% of the heap
- * unless set. An entry unused for thirty minutes expires. The byte ranges of the tiles are not kept here: the storage
- * caches them in the data pool when the storage parameters enable {@code storage.caching.enabled}.
+ * unless set. An entry stays until the pool needs its room, unless
+ * {@code io.tileverse.cache.metadata.expire-after-access} sets an expiry. The byte ranges of the tiles are not kept
+ * here: the storage caches them in the data pool when the storage parameters enable {@code storage.caching.enabled}.
  */
 public final class CogCaches {
 
     static final String LAYOUT_PARTITION = "tileverse-cog-layout";
 
     static final String TILE_INDEX_PARTITION = "tileverse-cog-tile-index";
-
-    private static final Duration EXPIRE_AFTER_ACCESS = Duration.ofMinutes(30);
 
     /** Charged to a layout on top of its directories: the header, the ghost area and the lists around them. */
     private static final int LAYOUT_OVERHEAD_BYTES = 512;
@@ -50,11 +48,11 @@ public final class CogCaches {
      * A constant: the pool compares the spec of a partition registered again by equality, and its weigher by identity.
      */
     private static final PartitionSpec<SourceIdentity, CogLayout> LAYOUTS =
-            new PartitionSpec<>((identity, layout) -> weigh(layout), EXPIRE_AFTER_ACCESS);
+            new PartitionSpec<>((identity, layout) -> weigh(layout));
 
     /** A constant, as the spec of the layouts is. */
     private static final PartitionSpec<TileIndex.ChunkKey, long[]> TILE_INDEX =
-            new PartitionSpec<>((key, chunk) -> CHUNK_OVERHEAD_BYTES + Long.BYTES * chunk.length, EXPIRE_AFTER_ACCESS);
+            new PartitionSpec<>((key, chunk) -> CHUNK_OVERHEAD_BYTES + Long.BYTES * chunk.length);
 
     private CogCaches() {}
 

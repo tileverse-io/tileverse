@@ -148,7 +148,7 @@ Adjacent reads alone do not hit: a request must repeat the exact `(offset, lengt
 The cache is a Caffeine cache shared by every `CachingRangeReader` of the same `CacheManager` (the default manager unless `builder(reader).cacheManager(...)` names another), partitioned by the source identifier of the wrapped reader:
 
 - Bounded to 20% of the maximum heap, weighed by cached bytes; over capacity, Caffeine evicts by its frequency and recency policy
-- Entries expire 60 seconds after their last access, and a system scheduler removes expired entries promptly
+- Entries stay until evicted, unless `io.tileverse.cache.data.expire-after-access` sets how long an unused entry is kept
 - `clearCache()` drops one source's entries; `getCacheStats()` reports hits, misses, evictions and the entry count
 - Thread-safe for concurrent access
 

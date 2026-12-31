@@ -5,7 +5,11 @@
  */
 package io.tileverse.cache;
 
+import java.time.DateTimeException;
+import java.time.Duration;
+import java.time.temporal.ChronoUnit;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.UnaryOperator;
@@ -15,8 +19,8 @@ import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 
 /**
- * Size settings of the shared caches. A setting is read from its system property first and from its environment
- * variable second.
+ * Settings of the shared caches: their sizes, and how long they keep an unused entry. A setting is read from its system
+ * property first and from its environment variable second.
  *
  * <p>The system property is named in lowercase, with dots and dashes. The environment variable has the name given to
  * that property by the relaxed binding of Spring Boot: dots become underscores, dashes are dropped, letters are
@@ -25,6 +29,10 @@ import org.jspecify.annotations.Nullable;
  * <p>A size is a share of the maximum heap, such as {@code 20%}, or a byte count. A byte count is an integer with an
  * optional unit {@code K}, {@code M} or {@code G}, in powers of 1024, optionally followed by {@code B} or {@code iB}:
  * {@code 512M}, {@code 1GiB} and {@code 4096} are byte counts. Units are case-insensitive.
+ *
+ * <p>An expiry is a positive duration or {@code none}. A duration is written as ISO-8601, such as {@code PT30M}, or as
+ * a number and a unit, such as {@code 30m}. The units are {@code ns}, {@code us}, {@code ms}, {@code s}, {@code m},
+ * {@code h} and {@code d}. A number without a unit counts milliseconds.
  *
  * <p>A blank value counts as unset. Any other invalid value fails the read, naming its source.
  */
@@ -37,6 +45,12 @@ public final class CacheSettings {
     /** The budget of the {@link CachePool#METADATA} pool, as a share of the heap or a byte count. */
     public static final String METADATA_MAX_SIZE = "io.tileverse.cache.metadata.max-size";
 
+    /** How long an unused entry stays in the {@link CachePool#DATA} pool, as a duration or {@code none}. */
+    public static final String DATA_EXPIRE_AFTER_ACCESS = "io.tileverse.cache.data.expire-after-access";
+
+    /** How long an unused entry stays in the {@link CachePool#METADATA} pool, as a duration or {@code none}. */
+    public static final String METADATA_EXPIRE_AFTER_ACCESS = "io.tileverse.cache.metadata.expire-after-access";
+
     /** The largest read kept by the byte-range cache, as a byte count. */
     public static final String DATA_MAX_READ_SIZE = "io.tileverse.cache.data.max-read-size";
 
@@ -46,8 +60,14 @@ public final class CacheSettings {
     /** The budget of the {@link CachePool#METADATA} pool when {@link #METADATA_MAX_SIZE} is unset. */
     public static final String DEFAULT_METADATA_MAX_SIZE = "10%";
 
+    /** The expiry of a pool when its setting is unset: the entries stay until the pool needs their room. */
+    public static final String DEFAULT_EXPIRE_AFTER_ACCESS = "none";
+
     /** The largest read kept by the byte-range cache when {@link #DATA_MAX_READ_SIZE} is unset. */
     public static final String DEFAULT_DATA_MAX_READ_SIZE = "16M";
+
+    /** The expiry of a pool without a time limit: 292 years, the longest time counted in nanoseconds by a long. */
+    static final Duration NEVER = Duration.ofNanos(Long.MAX_VALUE);
 
     private final UnaryOperator<@Nullable String> systemProperties;
     private final UnaryOperator<@Nullable String> environment;
@@ -94,6 +114,21 @@ public final class CacheSettings {
         return read(property, defaultValue).asByteCount();
     }
 
+    /**
+     * Reads how long an unused entry stays in {@code pool}.
+     *
+     * @return the time set, or {@link #NEVER} if the setting is {@code none} or longer
+     * @throws IllegalArgumentException if the value is neither a positive duration nor {@code none}
+     */
+    Duration expireAfterAccess(CachePool pool) {
+        String property =
+                switch (pool) {
+                    case DATA -> DATA_EXPIRE_AFTER_ACCESS;
+                    case METADATA -> METADATA_EXPIRE_AFTER_ACCESS;
+                };
+        return read(property, DEFAULT_EXPIRE_AFTER_ACCESS).asExpiry();
+    }
+
     private SetValue read(String property, String defaultValue) {
         Optional<SetValue> set = find(property);
         if (set.isPresent()) {
@@ -131,6 +166,22 @@ public final class CacheSettings {
                 "a share of the heap from 0% to 100%, or a byte count such as 512M";
 
         private static final String EXPECTED_BYTE_COUNT = "a byte count such as 16M";
+
+        private static final String NO_EXPIRY = "none";
+
+        private static final Pattern NUMBER_AND_UNIT = Pattern.compile("(\\d+)([a-z]{0,2})");
+
+        private static final Map<String, ChronoUnit> TIME_UNITS = Map.of(
+                "ns", ChronoUnit.NANOS,
+                "us", ChronoUnit.MICROS,
+                "ms", ChronoUnit.MILLIS,
+                "", ChronoUnit.MILLIS,
+                "s", ChronoUnit.SECONDS,
+                "m", ChronoUnit.MINUTES,
+                "h", ChronoUnit.HOURS,
+                "d", ChronoUnit.DAYS);
+
+        private static final String EXPECTED_EXPIRY = "a positive duration such as 30m or PT30M, or none";
 
         long asMaxSize(long maxHeapBytes) {
             Matcher percent = PERCENT.matcher(text);
@@ -185,6 +236,38 @@ public final class CacheSettings {
                 case "g" -> 1L << 30;
                 default -> throw new IllegalStateException("Unit not matched by the byte count pattern: " + unit);
             };
+        }
+
+        Duration asExpiry() {
+            if (text.equalsIgnoreCase(NO_EXPIRY)) {
+                return NEVER;
+            }
+            Duration expiry = parseDuration();
+            if (expiry.isZero() || expiry.isNegative()) {
+                throw rejected(EXPECTED_EXPIRY, null);
+            }
+            boolean longerThanNever = expiry.compareTo(NEVER) > 0;
+            return longerThanNever ? NEVER : expiry;
+        }
+
+        private Duration parseDuration() {
+            Matcher numberAndUnit = NUMBER_AND_UNIT.matcher(text.toLowerCase(Locale.ROOT));
+            try {
+                if (numberAndUnit.matches()) {
+                    return durationOf(numberAndUnit.group(1), numberAndUnit.group(2));
+                }
+                return Duration.parse(text);
+            } catch (DateTimeException | ArithmeticException | NumberFormatException malformed) {
+                throw rejected(EXPECTED_EXPIRY, malformed);
+            }
+        }
+
+        private static Duration durationOf(String number, String unit) {
+            ChronoUnit timeUnit = TIME_UNITS.get(unit);
+            if (timeUnit == null) {
+                throw new DateTimeException("unknown unit: " + unit);
+            }
+            return Duration.of(Long.parseLong(number), timeUnit);
         }
 
         private IllegalArgumentException rejected(String expected, @Nullable Exception cause) {
